@@ -93,11 +93,13 @@ jobs:
 
       - name: Lint Python with Ruff
         shell: bash
-        run: "$VENV_BIN/ruff" check python tests examples
+        run: |
+          "$VENV_BIN/ruff" check python tests examples
 
       - name: Run full pytest suite
         shell: bash
-        run: "$VENV_BIN/pytest"
+        run: |
+          "$VENV_BIN/pytest"
 
       - name: Multi-market numerical parity gate (cn_a_share & crypto_24x7)
         shell: bash
