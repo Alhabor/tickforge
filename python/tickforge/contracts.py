@@ -12,7 +12,15 @@ from .market import MarketProfile
 L2_EVENTS_SCHEMA_VERSION = "tickforge.l2_events.v1"
 ATOMIC_BARS_SCHEMA_VERSION = "tickforge.atomic_bars.v1"
 STAGE1_DAILY_SCHEMA_VERSION = "tickforge.stage1_daily.v1"
-STAGE1_ENGINE_VERSION = "0.2.0-v1"
+STAGE1_ENGINE_VERSION = "0.3.0-v1"
+
+
+class ExitCode(IntEnum):
+    OK = 0
+    RUNTIME_ERROR = 1
+    VALIDATION_ERROR = 2
+    PARITY_FAILED = 3
+    MISSING_NATIVE_CORE = 4
 
 
 class EventType(IntEnum):

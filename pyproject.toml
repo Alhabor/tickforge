@@ -4,7 +4,7 @@ build-backend = "maturin"
 
 [project]
 name = "tickforge"
-version = "0.2.0"
+version = "0.3.0"
 description = "Market-agnostic high-performance tick & order-book factor computation engine (Rust One-Pass + Deterministic L2/L3 LOB Replay + Polars)"
 readme = "README.md"
 license = { text = "MIT" }

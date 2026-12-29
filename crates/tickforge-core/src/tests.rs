@@ -854,7 +854,7 @@ fn atomic_without_lob_preserves_flow_and_versions_daily_metadata() -> Result<()>
         .find(|kv| kv.key == "tickforge.stage1")
         .unwrap();
     let value: serde_json::Value = serde_json::from_str(meta.value.as_deref().unwrap()).unwrap();
-    assert_eq!(value["engine_version"], "0.2.0-v1");
+    assert_eq!(value["engine_version"], "0.3.0-v1");
     config.selected_factors = Some(vec!["ofi_l1_norm".into()]);
     assert!(matches!(run_stage1_day(&config), Err(Error::Invalid(_))));
     Ok(())

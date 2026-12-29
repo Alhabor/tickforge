@@ -1,0 +1,74 @@
+# TickForge
+
+> Market-agnostic high-frequency tick & order-book factor computation engine (`v0.3.0`): Rust One-Pass streaming core + deterministic Top-5 LOB replay + Polars Stage-2 research layer. Built for Agent-First operation via JSON CLI (`TICKFORGE_OUTPUT=json`), semantic exit codes (`0/1/2/3/4`), and bundled Agent Skills.
+
+## Start Here (Agents)
+
+- [AGENTS.md](AGENTS.md): Universal Agent Operating Manual — bootstrap, build/test/lint/parity commands, repo map, 6-recipe decision tree, invariants, and verification gate.
+- [CLAUDE.md](CLAUDE.md): Concise Claude Code entrypoint importing `AGENTS.md`.
+- [README.md](README.md): Chinese-first overview, Agent-First onboarding, benchmark results, CLI summary, and cross-platform quickstart.
+
+## CLI Introspection Commands
+
+- `TICKFORGE_OUTPUT=json tickforge doctor --json`: Environment & readiness preflight (Python, native core, tzdata, Rust, maturin, bundled skills).
+- `tickforge schema --json`: Machine-readable Arrow schemas (`l2_events`, `atomic_bars`, `stage1_daily`, `symbols`), Pydantic JSON Schemas, enums, and market/factor/mapping catalogs.
+- `tickforge probe <FILE> --json`: Inspect unknown Parquet/CSV/CSV.GZ files and emit a ready-to-edit `SchemaMapping` + `suggested_convert_command`.
+- `tickforge sweep --data-dir <DIR> --date <DATE> --grid-json '[...]' --json`: Execute multi-configuration parameter sweeps and return IC/RankIC/Q5-Q1 rows.
+- `tickforge skill list|show|install`: List, print, or install bundled Agent Skills (`--target codex|claude|gemini|agents|dir`).
+- Semantic exit codes (`python/tickforge/agent_io.py`): `0 OK`, `1 RUNTIME_ERROR`, `2 VALIDATION_ERROR`, `3 PARITY_FAILED`, `4 MISSING_NATIVE_CORE`.
+
+## Bundled Agent Skills
+
+- [skills/tickforge-operate/SKILL.md](skills/tickforge-operate/SKILL.md): Operate TickForge for data onboarding, multi-market runs, parameter sweeps, LOB inspection, and parity verification.
+- [skills/tickforge-extend/SKILL.md](skills/tickforge-extend/SKILL.md): Extend TickForge with Stage-2 factors, Stage-1 Rust operators, custom `MarketProfile`s, and safe LOB changes.
+- [python/tickforge/bundled_skills/tickforge-operate/SKILL.md](python/tickforge/bundled_skills/tickforge-operate/SKILL.md): Wheel-bundled byte-identical mirror of `tickforge-operate`.
+- [python/tickforge/bundled_skills/tickforge-extend/SKILL.md](python/tickforge/bundled_skills/tickforge-extend/SKILL.md): Wheel-bundled byte-identical mirror of `tickforge-extend`.
+
+## Agent Recipes
+
+- [docs/agent-recipes/01-onboard-vendor-feed.md](docs/agent-recipes/01-onboard-vendor-feed.md): Probe, map, convert, inspect, and parity-verify vendor Parquet/CSV feeds.
+- [docs/agent-recipes/02-add-stage2-factor.md](docs/agent-recipes/02-add-stage2-factor.md): Register market-agnostic `@stage2_factor` and `@register_transform` plugins without rebuilding Rust.
+- [docs/agent-recipes/03-add-stage1-rust-operator.md](docs/agent-recipes/03-add-stage1-rust-operator.md): Add a native Rust Stage-1 operator in `crates/tickforge-core/src/factors/` with Pandas oracle parity.
+- [docs/agent-recipes/04-add-market-profile.md](docs/agent-recipes/04-add-market-profile.md): Add a new `MarketProfile` preset across Rust, Python, YAML, simulator, and parity tests.
+
+## Core Documentation & Specifications
+
+- [docs/architecture.md](docs/architecture.md): Three-layer data flow, bounded concurrency, anti-cross LOB replay, and parity discipline.
+- [docs/protocol.md](docs/protocol.md): Frozen schemas (`tickforge.l2_events.v1`, `tickforge.atomic_bars.v1`, `tickforge.stage1_daily.v1`, `MarketProfile`) and plugin interfaces.
+- [docs/market-profiles.md](docs/market-profiles.md): Built-in market presets (`cn_a_share`, `us_equity`, `hk_equity`, `crypto_24x7`, `cn_futures`), scaling math, and custom YAML profiles.
+- [docs/factor-spec.md](docs/factor-spec.md): Mathematical specification of `SessionClock`, LOB replay, 22 Stage-1 factors, 8 Stage-2 factors, and transforms.
+- [docs/adapter-guide.md](docs/adapter-guide.md): Real L2 ingestion guide using `SchemaMapping.preset(...)`, split tables, CSV, and custom `DataAdapter`.
+- [docs/extending-operators.md](docs/extending-operators.md): Developer guide for custom Stage-2 factors, transforms, and Rust operators.
+
+## Configurations & Market Presets
+
+- [configs/markets/cn_a_share.yaml](configs/markets/cn_a_share.yaml): China A-share equity preset (`Asia/Shanghai`, `CNY`, 237 60s bars).
+- [configs/markets/us_equity.yaml](configs/markets/us_equity.yaml): US equity preset (`America/New_York`, `USD`, 390 60s bars).
+- [configs/markets/hk_equity.yaml](configs/markets/hk_equity.yaml): Hong Kong equity preset (`Asia/Hong_Kong`, `HKD`, 330 60s bars).
+- [configs/markets/crypto_24x7.yaml](configs/markets/crypto_24x7.yaml): Crypto 24/7 preset (`UTC`, `USDT`, `qty_scale=1e-4`, 1440 60s bars).
+- [configs/markets/cn_futures.yaml](configs/markets/cn_futures.yaml): China futures preset (`Asia/Shanghai`, `CNY`, `contract_multiplier=300`, 240 60s bars).
+- [configs/default.yaml](configs/default.yaml): Default pipeline config (`cn_a_share`).
+- [configs/us_equity.yaml](configs/us_equity.yaml): US equity pipeline config.
+- [configs/crypto_24x7.yaml](configs/crypto_24x7.yaml): Crypto 24/7 pipeline config.
+- [configs/stress_5000.yaml](configs/stress_5000.yaml): 5,000-symbol stress test config.
+
+## Runnable Examples
+
+- [examples/README.md](examples/README.md): Overview of runnable examples and CLI options.
+- [examples/01_a_share_5000_showcase.py](examples/01_a_share_5000_showcase.py): Flagship A-share L2 end-to-end showcase (200 to 5,000 symbols).
+- [examples/02_custom_factors_and_tuning.py](examples/02_custom_factors_and_tuning.py): Custom `@tf.factor`, `@tf.transform`, and `Engine.sweep` ablation.
+- [examples/03_multi_market_and_real_data.py](examples/03_multi_market_and_real_data.py): Multi-market switching and CSV ingestion with parity verification.
+
+## Key Source Entrypoints
+
+- [crates/tickforge-core/src/schema.rs](crates/tickforge-core/src/schema.rs): Stage-1 version, factor catalog, `FactorMask`, and Arrow schemas.
+- [crates/tickforge-core/src/market.rs](crates/tickforge-core/src/market.rs): Rust `MarketProfile` and `SessionClock`.
+- [crates/tickforge-core/src/orderbook.rs](crates/tickforge-core/src/orderbook.rs): Deterministic L2 `LimitOrderBook` and OFI step.
+- [crates/tickforge-core/src/factors/mod.rs](crates/tickforge-core/src/factors/mod.rs): `StreamOperator`, `OperatorCatalog`, and `Buckets`.
+- [crates/tickforge-py/src/lib.rs](crates/tickforge-py/src/lib.rs): PyO3 native extension module (`tickforge._core`).
+- [python/tickforge/agent_io.py](python/tickforge/agent_io.py): `ExitCode` and structured JSON envelope emitter.
+- [python/tickforge/cli.py](python/tickforge/cli.py): Typer CLI implementation.
+- [python/tickforge/sdk.py](python/tickforge/sdk.py): Flat Python SDK (`Engine`, `factor`, `transform`, `market`, `mapping`).
+- [python/tickforge/contracts.py](python/tickforge/contracts.py): Protocol versions, enums, and structural plugin protocols.
+- [python/tickforge/baselines/pandas_ref.py](python/tickforge/baselines/pandas_ref.py): Scalar Pandas Golden Reference oracle.
+- [tests/test_agent_contracts.py](tests/test_agent_contracts.py): Automated lockstep catalog, bundled-skill byte equality, and cited-path contract tests.

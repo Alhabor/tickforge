@@ -2,7 +2,7 @@ use crate::{Error, Result};
 use arrow::datatypes::{DataType::*, Field, Schema, SchemaRef};
 use std::sync::Arc;
 
-pub const STAGE1_ENGINE_VERSION: &str = "0.2.0-v1";
+pub const STAGE1_ENGINE_VERSION: &str = "0.3.0-v1";
 pub const EVENT_ADD: u8 = 1;
 pub const EVENT_CANCEL: u8 = 2;
 pub const EVENT_TRADE: u8 = 3;

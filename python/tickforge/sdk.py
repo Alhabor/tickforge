@@ -11,6 +11,7 @@ import polars as pl
 import yaml
 
 from .adapters import CsvIngestionAdapter, DataAdapter, SchemaMapping, convert_to_canonical_parquet
+from .agent_io import probe_file
 from .config import NeutralizationConfig, PipelineConfig, canonical_date
 from .factors import register_transform, stage2_factor
 from .market import MarketProfile
@@ -229,6 +230,10 @@ class Engine:
             )
             for i in range(days)
         ]
+
+    def probe(self, path: str | Path, *, sample_rows: int = 2000) -> dict[str, Any]:
+        """Inspect a vendor sample using the configured market clock and units."""
+        return probe_file(path, market=self.market, sample_rows=sample_rows)
 
     def ingest(
         self,

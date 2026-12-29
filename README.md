@@ -12,6 +12,30 @@
 
 ---
 
+## Agent-First 接入（Skill + JSON CLI + `AGENTS.md`）
+
+TickForge **v0.3.0** 原生面向 **AI Coding Agents**（Codex、Claude Code、Antigravity / Gemini CLI、OpenCode、Cursor）设计：零猜测自检、单通道结构化 JSON、语义化退出码与随包分发的开放标准 Skills。
+
+```bash
+# 1. 一键安装内置 Agent Skills（支持 codex / claude / gemini / agents / dir）
+tickforge skill install --target codex    # 或 claude | gemini | agents
+
+# 2. 开启单通道确定性 JSON 模式（stdout 严格为单个 UTF-8 JSON 对象，无 ANSI 噪声）
+export TICKFORGE_OUTPUT=json              # PowerShell: $env:TICKFORGE_OUTPUT="json"
+
+# 3. 零猜测环境自检 + Schema / 目录自省 + 未知数据探测 + 参数网格扫描
+tickforge doctor --json                   # 环境 / 原生核 / tzdata / Skills 就绪检查
+tickforge schema --json                   # Arrow Schema、Pydantic JSON Schema、枚举与全量目录
+tickforge probe vendor_l2.parquet --json  # 自动推断时间戳、缩放乘数并生成 mapping.yaml 与转换命令
+tickforge sweep --data-dir data/demo --date 2025-03-03 \
+  --grid-json '[{"big_order_threshold": 100000, "mad_k": 2.0}, {"big_order_threshold": 300000, "mad_k": 3.0}]' --json
+```
+
+- **语义化退出码**：`0` (`OK`) · `1` (`RUNTIME_ERROR`) · `2` (`VALIDATION_ERROR`) · `3` (`PARITY_FAILED`，仍附带 `data` 偏差详情) · `4` (`MISSING_NATIVE_CORE`)。
+- **Agent 上下文与操作手册**：[`AGENTS.md`](AGENTS.md)（通用操作手册） · [`CLAUDE.md`](CLAUDE.md)（Claude Code 入口） · [`llms.txt`](llms.txt)（机器可读索引） · [`skills/`](skills/)（`tickforge-operate` / `tickforge-extend`，与 `python/tickforge/bundled_skills/` 字节一致） · [`docs/agent-recipes/`](docs/agent-recipes/)（4 份原子操作配方）。
+
+---
+
 ## 核心亮点
 
 - **跨市场 `MarketProfile` + `SessionClock` 抽象**：内置 **`cn_a_share`、`us_equity`、`hk_equity`、`crypto_24x7`、`cn_futures`** 5 套一等市场预设，支持 15 行 YAML 自定义交易时段、时区、碎片数量 `qty_scale`、合约乘数 `contract_multiplier`、任意聚合周期 `bar_interval_ms` 与暴露列名，零内核改动切换市场。
@@ -169,18 +193,25 @@ Linux/macOS 也支持 `Makefile` 快捷命令：`make demo`、`make demo-crypto`
 
 ## CLI 命令总览
 
+> 所有命令均支持 `--json`（或全局环境变量 `TICKFORGE_OUTPUT=json`），输出单通道 JSON 信封并返回语义化退出码 `0/1/2/3/4`。
+
 | 命令 | 说明 | 关键参数 |
 |---|---|---|
-| `tickforge init` | 一键生成可运行的项目模板（`tickforge.yaml` + `mapping.yaml` + `run_custom.py`） | `[DIR]`, `--market`, `--preset`, `--force` |
-| `tickforge info` | 打印引擎版本、协议版本、CPU 核数、内置市场与因子统计 | — |
-| `tickforge markets` | 以 Rich 表格列出全部内置 `MarketProfile` 预设与缩放/时段参数 | — |
-| `tickforge factors` | 以 Rich 表格列出全部 22 个 Stage-1 内置因子与 Stage-2 衍生因子 | — |
-| `tickforge sim` | 生成撮合一致的跨市场 L2 合成 Parquet 分片与元数据 | `--market`, `--date`, `--days`, `--symbols`, `--events-per-symbol`, `--shards`, `--output`, `--seed`, `--threads` |
-| `tickforge run` | 运行端到端流水线（Stage 1 + `atomic_bars` + Stage 2 + 诊断 + HTML 报告） | `--market`, `--config`, `--data-dir`, `--date`, `--dates`, `--factors`, `--threads`, `--force`, `--report` |
-| `tickforge parity` | 执行 Rust One-Pass vs Pandas Golden Reference 跨市场数值一致性门禁 | `--market`, `--data-dir`, `--date`, `--symbols`, `--rtol`, `--atol`, `--report` |
-| `tickforge bench` | 执行三引擎对比、共享 I/O 缩放、线程扩展与峰值 RSS 内存基准 | `--market`, `--data-dir`, `--date`, `--symbols`, `--events-per-symbol`, `--pandas-symbols`, `--stress-symbols`, `--report`, `--json-out` |
-| `tickforge inspect` | 按目标市场时区与 `price_scale` 回放并检视单标的 Top-5 LOB 快照与日频因子 | `--market`, `--data-dir`, `--date`, `--symbol-id`, `--snapshots` |
-| `tickforge convert` | 将外部 CSV 或自定义 Parquet（含分离式 orders + trades）转为 `tickforge.l2_events.v1` | `--market`, `--preset`, `--orders`, `--trades`, `--events`, `--date`, `--output`, `--shards`, `--mapping` |
+| `tickforge doctor` | 单次环境与就绪预检（Python、原生核、tzdata、Rust、maturin、Skills） | `--json` |
+| `tickforge schema` | 导出机器可读 Arrow / JSON Schema、枚举、市场/因子/映射目录 | `--target`, `--json` |
+| `tickforge probe` | 探测任意未知 Parquet / CSV / CSV.GZ 并推断 `SchemaMapping` 与转换命令 | `<FILE>`, `--market`, `--sample-rows`, `--json` |
+| `tickforge sweep` | CLI 直接执行多组参数网格消融并返回 IC / RankIC / Q5-Q1 JSON | `--data-dir`, `--date`, `--grid-json`, `--market`, `--config`, `--factors`, `--json` |
+| `tickforge skill` | 列出、查看或安装随包分发的开放标准 Agent Skills | `list\|show\|install`, `[NAME]`, `--target`, `--dir`, `--force`, `--json` |
+| `tickforge init` | 一键生成可运行的项目模板（`tickforge.yaml` + `mapping.yaml` + `run_custom.py`） | `[DIR]`, `--market`, `--preset`, `--force`, `--json` |
+| `tickforge info` | 打印引擎版本、协议版本、CPU 核数、内置市场与因子统计 | `--json` |
+| `tickforge markets` | 列出全部内置 `MarketProfile` 预设与缩放/时段参数 | `--json` |
+| `tickforge factors` | 列出全部 22 个 Stage-1 内置因子与 Stage-2 衍生因子 | `--json` |
+| `tickforge sim` | 生成撮合一致的跨市场 L2 合成 Parquet 分片与元数据 | `--market`, `--date`, `--days`, `--symbols`, `--events-per-symbol`, `--shards`, `--output`, `--seed`, `--threads`, `--overwrite`, `--json` |
+| `tickforge run` | 运行端到端流水线（Stage 1 + `atomic_bars` + Stage 2 + 诊断 + HTML 报告） | `--market`, `--config`, `--data-dir`, `--date`, `--dates`, `--factors`, `--threads`, `--force`, `--report`, `--json` |
+| `tickforge parity` | 执行 Rust One-Pass vs Pandas Golden Reference 数值一致性门禁（失败退出码 `3`） | `--market`, `--data-dir`, `--date`, `--symbols`, `--rtol`, `--atol`, `--report`, `--json` |
+| `tickforge bench` | 执行三引擎对比、共享 I/O 缩放、线程扩展与峰值 RSS 内存基准 | `--market`, `--data-dir`, `--date`, `--symbols`, `--events-per-symbol`, `--pandas-symbols`, `--stress-symbols`, `--report`, `--json-out`, `--json` |
+| `tickforge inspect` | 按目标市场时区与 `price_scale` 回放并检视单标的 Top-5 LOB 快照与日频因子 | `--market`, `--data-dir`, `--date`, `--symbol-id`, `--snapshots`, `--json` |
+| `tickforge convert` | 将外部 CSV 或自定义 Parquet（含分离式 orders + trades）转为 `tickforge.l2_events.v1` | `--market`, `--preset`, `--orders`, `--trades`, `--events`, `--date`, `--output`, `--shards`, `--mapping`, `--allow-approx-order`, `--json` |
 
 ---
 
@@ -188,6 +219,9 @@ Linux/macOS 也支持 `Makefile` 快捷命令：`make demo`、`make demo-crypto`
 
 | 文档 | 内容说明 |
 |---|---|
+| [Agent 操作手册 (`AGENTS.md`)](AGENTS.md) | 通用 AI Agent 接管手册：JSON 自检、构建/测试命令、仓库映射、6 类修改决策树、不变量与验证门禁 |
+| [机器可读索引 (`llms.txt`)](llms.txt) | 标准 `llms.txt` 上下文索引（文档、配方、Skills、配置、示例与源码入口） |
+| [Agent 配方集 (`docs/agent-recipes/`)](docs/agent-recipes/) | 4 份原子操作配方：接入厂商数据、新增 Stage-2 因子、新增 Stage-1 Rust 算子、新增市场预设 |
 | [架构设计文档 (`docs/architecture.md`)](docs/architecture.md) | 三层数据流、瓶颈建模、One-Pass `FactorMask`、有界并发调度、瞬态交叉盘口回放与跨市场 Parity 纪律 |
 | [协议与接口规范 (`docs/protocol.md`)](docs/protocol.md) | 4 套版本化协议（`l2_events.v1`、`atomic_bars.v1`、`stage1_daily.v1`、`MarketProfile`）、`SessionClock` 与标准化插件接口 |
 | [市场配置指南 (`docs/market-profiles.md`)](docs/market-profiles.md) | 5 个内置市场预设详表、`qty_scale` / `contract_multiplier` 缩放机制、15 行自定义 YAML 示例（5s/15s/300s Bar） |
@@ -201,18 +235,22 @@ Linux/macOS 也支持 `Makefile` 快捷命令：`make demo`、`make demo-crypto`
 
 ```text
 tickforge/
+├── AGENTS.md                   # 通用 AI Agent 操作手册（v0.3.0）
+├── CLAUDE.md                   # Claude Code 精简入口（引用 @AGENTS.md）
+├── llms.txt                    # 机器可读文档与源码索引
 ├── Cargo.toml                  # Rust workspace (tickforge-core + tickforge-py)
 ├── pyproject.toml              # Python 打包、maturin 配置、pytest 与 ruff 规则
 ├── Makefile                    # 跨市场开发、测试、Parity 与 Benchmark 入口 (MARKET=...)
 ├── .github/workflows/ci.yml    # GitHub Actions CI（Linux / macOS / Windows 三平台 Release Wheel + 双市场 Parity）
+├── skills/                     # 开放标准 Agent Skills（tickforge-operate / tickforge-extend）
 ├── configs/                    # 流水线配置与 5 大内置市场预设 YAML
 ├── examples/                   # 3 个可直接运行的渐进式样例（含 5,000 股 A 股旗舰 Showcase）
 ├── crates/
 │   ├── tickforge-core/         # 原生 MarketProfile、SessionClock、LOB 回放、模拟器与 One-Pass 引擎
 │   └── tickforge-py/           # PyO3 绑定 (tickforge._core)
-├── python/tickforge/           # sdk / contracts / market / adapters / Stage-2 Polars / Baselines / Parity / CLI
-├── tests/                      # 121 个单元、SDK、跨平台与跨市场数值一致性测试
-└── docs/                       # 架构、协议、市场配置、因子规范、接入与扩展文档
+├── python/tickforge/           # agent_io / sdk / contracts / market / adapters / Stage-2 / Baselines / Parity / CLI / bundled_skills
+├── tests/                      # 单元、SDK、跨平台、跨市场数值一致性与 Agent 契约测试
+└── docs/                       # 架构、协议、市场配置、因子规范、接入、扩展与 agent-recipes/
 ```
 
 ---

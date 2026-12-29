@@ -101,6 +101,12 @@ jobs:
         run: |
           "$VENV_BIN/pytest"
 
+      - name: Agent-First preflight (doctor, schema & bundled skills)
+        shell: bash
+        run: |
+          "$VENV_BIN/tickforge" doctor --json
+          "$VENV_BIN/tickforge" skill list --json
+
       - name: Multi-market numerical parity gate (cn_a_share & crypto_24x7)
         shell: bash
         run: |

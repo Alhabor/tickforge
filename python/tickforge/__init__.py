@@ -1,5 +1,7 @@
 """TickForge's Python API. Native replay is loaded only when requested."""
 
+__version__ = "0.3.0"
+
 from .adapters import (
     CsvIngestionAdapter,
     DataAdapter,
@@ -7,6 +9,7 @@ from .adapters import (
     SchemaMapping,
     convert_to_canonical_parquet,
 )
+from .agent_io import export_schemas, probe_file, run_doctor
 from .config import (
     DataConfig,
     DiagnosticsConfig,
@@ -15,7 +18,7 @@ from .config import (
     Stage1Config,
     Stage2Config,
 )
-from .contracts import EventType, OrderType, Side
+from .contracts import EventType, ExitCode, OrderType, Side
 from .factors import (
     ALL_BUILTIN_FACTORS,
     FACTOR_DESCRIPTIONS,
@@ -33,8 +36,6 @@ from .market import MarketProfile, SessionWindow, list_market_presets
 from .pipeline import PipelineRunner, PipelineRunResult
 from .sdk import Engine, factor, mapping, market, transform
 
-__version__ = "0.2.0"
-
 __all__ = [
     "Engine",
     "factor",
@@ -46,6 +47,10 @@ __all__ = [
     "SessionWindow",
     "list_market_presets",
     "EventType",
+    "ExitCode",
+    "probe_file",
+    "run_doctor",
+    "export_schemas",
     "Side",
     "OrderType",
     "NeutralizationConfig",
