@@ -1,0 +1,15 @@
+[package]
+name = "tickforge-py"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lib]
+name = "_core"
+crate-type = ["cdylib"]
+
+[dependencies]
+tickforge-core = { path = "../tickforge-core" }
+pyo3.workspace = true
+rayon.workspace = true

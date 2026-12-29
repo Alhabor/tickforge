@@ -1,0 +1,96 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  rust:
+    name: Rust Core (fmt & test)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Check Rust formatting (optional)
+        continue-on-error: true
+        run: cargo fmt --all -- --check
+
+      - name: Run Rust core tests & clippy
+        run: |
+          cargo test -p tickforge-core
+          cargo clippy -p tickforge-core --all-targets -- -D warnings
+
+  python:
+    name: Python ${{ matrix.python }} release wheel, parity & Ruff
+    strategy:
+      matrix:
+        python: ["3.11", "3.12"]
+    runs-on: ubuntu-latest
+    env:
+      VIRTUAL_ENV: ${{ github.workspace }}/.venv
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Setup uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+
+      - name: Setup Python ${{ matrix.python }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+
+      - name: Build and install the release wheel
+        run: |
+          uv venv --python "${{ matrix.python }}" .venv
+          uv pip install --python .venv/bin/python "maturin>=1.7,<2"
+          .venv/bin/maturin build --release --interpreter .venv/bin/python
+          uv pip install --python .venv/bin/python target/wheels/*.whl pytest ruff
+
+      - name: Lint Python with Ruff
+        run: .venv/bin/ruff check python tests
+
+      - name: Run pytest suite
+        run: .venv/bin/pytest
+
+      - name: Numerical parity gate (Rust One-Pass vs Pandas golden reference)
+        run: |
+          .venv/bin/tickforge sim \
+            --date 2025-03-03 \
+            --symbols 20 \
+            --events-per-symbol 2000 \
+            --shards 4 \
+            --output /tmp/tickforge_ci_data \
+            --seed 42
+          .venv/bin/tickforge parity \
+            --data-dir /tmp/tickforge_ci_data \
+            --date 2025-03-03 \
+            --symbols 20 \
+            --atol 1e-7 \
+            --rtol 1e-6

@@ -1,0 +1,148 @@
+"""Canonicalization at the CSV / vendor-Parquet boundary."""
+
+import polars as pl
+import pytest
+
+from tickforge.adapters import (
+    CsvIngestionAdapter,
+    PartitionedParquetAdapter,
+    SchemaMapping,
+    convert_to_canonical_parquet,
+)
+
+from .test_orderbook import AM, DATE, SCHEMA
+
+
+def test_csv_vendor_mapping_partition_and_replacement(tmp_path):
+    raw = tmp_path / "ticks.csv"
+    raw.write_text(
+        "code,t,kind,dir,px,qty,id\n"
+        "000001.SZ,093000123,C,B,10.01,1,9223372036854775825\n"
+        "600000.SH,093000124,A,S,3.45,12,2\n"
+        "000001.SZ,092959999,A,B,10.01,2,9223372036854775825\n"
+    )
+    adapter = CsvIngestionAdapter(
+        tmp_path,
+        SchemaMapping(
+            columns={
+                "code": "symbol_id",
+                "t": "timestamp_ms",
+                "kind": "event_type",
+                "dir": "side",
+                "px": "price_ticks",
+                "qty": "volume",
+                "id": "order_id",
+            },
+            event_type_map={"A": 1, "C": 2},
+            side_map={"B": 1, "S": 2},
+            timestamp_format="hhmmss_mmm",
+            price_multiplier=10_000,
+        ),
+    )
+    paths = adapter.convert(DATE, events=raw, num_shards=2)
+    assert adapter.discover_dates() == [DATE]
+    assert adapter.get_shard_paths(DATE) == paths
+    assert len(paths) == 2
+    for path in paths:
+        data = pl.read_parquet(path)
+        assert data.schema == pl.Schema(SCHEMA)
+        assert data["symbol_id"].n_unique() == 1
+    one = pl.read_parquet(paths).filter(pl.col("symbol_id") == 1)
+    assert one["event_type"].to_list() == [1, 2]
+    assert one["timestamp_ms"].to_list() == [AM - 1, AM + 123]
+    assert one["biz_seq"].to_list() == [1, 2]
+    assert one["price_ticks"].to_list() == [100_100, 100_100]
+    assert one["order_id"].to_list() == [2**63 + 17] * 2
+    replacement = adapter.convert(DATE, events=raw, num_shards=1)
+    assert PartitionedParquetAdapter(tmp_path).get_shard_paths(DATE) == replacement
+    assert pl.read_parquet(replacement)["symbol_id"].to_list() == [1, 1, 600000]
+
+
+def test_split_parquet_merges_by_shared_sequence(tmp_path):
+    common = {"symbol_id": 7, "timestamp_ms": AM, "price_ticks": 100_000, "volume": 10}
+    orders = tmp_path / "orders.parquet"
+    trades = tmp_path / "trades.parquet"
+    pl.DataFrame({**common, "biz_seq": [3, 1], "side": [2, 1], "id": [9, 8]}).write_parquet(orders)
+    pl.DataFrame({**common, "biz_seq": [2], "buyer": [8]}).write_parquet(trades)
+    paths = convert_to_canonical_parquet(
+        tmp_path,
+        DATE,
+        orders=orders,
+        trades=trades,
+        num_shards=1,
+        mapping=SchemaMapping(
+            orders_columns={"id": "order_id"}, trades_columns={"buyer": "bid_order_id"}
+        ),
+    )
+    result = pl.read_parquet(paths)
+    assert result.schema == pl.Schema(SCHEMA)
+    assert result.select("event_type", "order_id", "bid_order_id").rows() == [
+        (1, 8, 0),
+        (3, 0, 8),
+        (1, 9, 0),
+    ]
+
+
+@pytest.mark.parametrize("bad", [{"volume": 0}, {"event_type": 4}, {"biz_seq": [1, 1]}])
+def test_reject_invalid_events_without_publishing(tmp_path, bad):
+    frame = pl.DataFrame(
+        {
+            "symbol_id": [1, 1],
+            "timestamp_ms": AM,
+            "price_ticks": 100_000,
+            "volume": 100,
+            "event_type": 3,
+            **bad,
+        }
+    )
+    with pytest.raises(ValueError):
+        convert_to_canonical_parquet(tmp_path, DATE, events=frame)
+    assert not PartitionedParquetAdapter(tmp_path).get_shard_paths(DATE)
+
+
+@pytest.mark.parametrize("leg, side", [("bid_order_id", 1), ("ask_order_id", 2)])
+def test_split_trades_mapped_cancel_derives_order_id(tmp_path, leg, side):
+    common = {"symbol_id": 1, "timestamp_ms": AM, "volume": 10}
+    orders = pl.DataFrame(
+        {**common, "price_ticks": 100_000, "biz_seq": 1, "side": side, "order_id": 42}
+    )
+    trades = pl.DataFrame({**common, "price_ticks": 0, "biz_seq": 2, "code": "C", leg: 42})
+    paths = convert_to_canonical_parquet(
+        tmp_path,
+        DATE,
+        orders=orders,
+        trades=trades,
+        mapping=SchemaMapping(trades_columns={"code": "event_type"}, event_type_map={"C": 2}),
+    )
+    assert pl.read_parquet(paths).select(
+        "event_type", "side", "order_id", "bid_order_id", "ask_order_id"
+    ).rows() == [(1, side, 42, 0, 0), (2, side, 42, 0, 0)]
+
+
+def test_split_same_ms_requires_sequence_or_explicit_approximation(tmp_path):
+    common = {"symbol_id": 1, "timestamp_ms": AM, "volume": 10, "price_ticks": 100_000}
+    orders = pl.DataFrame({**common, "side": 1, "order_id": 42})
+    trades = pl.DataFrame({**common, "bid_order_id": 42})
+    with pytest.raises(ValueError, match="biz_seq|allow_approximate_order"):
+        convert_to_canonical_parquet(tmp_path, DATE, orders=orders, trades=trades)
+    with pytest.warns(UserWarning, match="approximate"):
+        paths = convert_to_canonical_parquet(
+            tmp_path, DATE, orders=orders, trades=trades, allow_approximate_order=True
+        )
+    assert pl.read_parquet(paths).select("biz_seq", "event_type").rows() == [(1, 1), (2, 3)]
+
+
+@pytest.mark.parametrize("timestamp_format", ["epoch_ms", "iso_datetime"])
+def test_reject_wrong_shanghai_date(tmp_path, timestamp_format):
+    from datetime import datetime
+
+    # Still Jan 5 in UTC, already Jan 6 in Shanghai.
+    instant = datetime.fromisoformat(f"{DATE}T16:30:00+00:00")
+    ts = int(instant.timestamp() * 1000) if timestamp_format == "epoch_ms" else instant.isoformat()
+    events = pl.DataFrame(
+        {"symbol_id": 1, "timestamp_ms": ts, "volume": 1, "price_ticks": 100_000, "event_type": 3}
+    )
+    with pytest.raises(ValueError, match="date"):
+        convert_to_canonical_parquet(
+            tmp_path, DATE, events=events, mapping=SchemaMapping(timestamp_format=timestamp_format)
+        )
