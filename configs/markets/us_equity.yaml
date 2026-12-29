@@ -1,0 +1,30 @@
+name: us_equity
+timezone: America/New_York
+quote_currency: USD
+price_scale: 0.0001
+qty_scale: 1.0
+contract_multiplier: 1.0
+bar_interval_ms: 60000
+day_ms: 86400000
+sessions:
+- name: regular
+  start_ms: 34200000
+  end_ms: 57600000
+pre_open_start_ms: 32400000
+lot_size: 1
+price_tick_step: 100
+price_limit_pct: null
+lob_depth: 5
+ofi_weights:
+- 1.0
+- 0.8
+- 0.6
+- 0.4
+- 0.2
+big_order_threshold: 50000.0
+small_order_threshold: 10000.0
+symbol_suffix: US
+neutralize_categorical:
+- sector
+neutralize_log_continuous:
+- mkt_cap

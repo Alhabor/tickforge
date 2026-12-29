@@ -19,7 +19,19 @@ from rich.text import Text
 
 if TYPE_CHECKING:
     from .benchmark import BenchmarkReport, EngineBenchRow
+    from .market import MarketProfile
     from .parity import ParityReport
+
+
+def _header(*markets: str | MarketProfile | dict[str, Any] | None) -> str:
+    names = []
+    for market in markets:
+        if isinstance(market, dict):
+            market = market.get("name")
+        name = market if isinstance(market, str) else getattr(market, "name", None)
+        if name and name not in names:
+            names.append(name)
+    return " · ".join(["TICKFORGE / LEVEL 2", *names])
 
 
 def _value(value: Any) -> str:
@@ -71,7 +83,7 @@ def _bench_groups(report: BenchmarkReport) -> Iterable[tuple[str, str, list[Engi
     yield "shared", "Shared-I/O scaling", report.shared_io_scaling
     yield "threads", "Multi-core scaling", report.thread_scaling
     if report.stress_test:
-        yield "stress", "Full-market stress test · LOB + atomic 1m cache", [report.stress_test]
+        yield "stress", "Full-market stress test · LOB + atomic bars", [report.stress_test]
 
 
 def _bench_rows(
@@ -116,6 +128,7 @@ def _rich_table(
 def render_parity_terminal(report: ParityReport, console: Console | None = None) -> None:
     """Compare errors and missing values without hiding mismatched NaN positions."""
     console = console or Console()
+    console.print(Text(_header(report.market), style="bold cyan"))
     console.print(Text(_parity_summary(report)))
     rows = (
         [factor, n, f"{rust}/{pandas}", nan, absolute, relative, passed]
@@ -132,6 +145,7 @@ def render_parity_terminal(report: ParityReport, console: Console | None = None)
 def render_benchmark_terminal(report: BenchmarkReport, console: Console | None = None) -> None:
     """Show measured wall time and distinguish extrapolated timings."""
     console = console or Console()
+    console.print(Text(_header(report.market), style="bold cyan"))
     console.print(Text(f"{report.date} · {report.cpu_count} CPUs · {report.ram_gb:.1f} GB RAM"))
     console.print(Text(_RSS_NOTE))
     for mode, title, group in _bench_groups(report):
@@ -168,10 +182,15 @@ def render_benchmark_terminal(report: BenchmarkReport, console: Console | None =
             )
 
 
-def render_diagnostics_terminal(diag_df: pl.DataFrame, console: Console | None = None) -> None:
+def render_diagnostics_terminal(
+    diag_df: pl.DataFrame, console: Console | None = None, market: str | MarketProfile | None = None
+) -> None:
     """Preserve the pipeline's diagnostic columns, including custom statistics."""
+    console = console or Console()
+    if market is not None:
+        console.print(Text(_header(market), style="bold cyan"))
     _rich_table(
-        console or Console(),
+        console,
         "Factor IC diagnostics",
         diag_df.columns,
         ([_value(v) for v in row] for row in diag_df.iter_rows()),
@@ -372,16 +391,23 @@ def generate_html_report(
     diagnostics: pl.DataFrame | None = None,
     pipeline_summary: dict[str, Any] | None = None,
     title: str = "TickForge Diagnostic & Benchmark Report",
+    market: str | MarketProfile | None = None,
 ) -> Path:
     """Write a self-contained HTML file with inline SVG and no external assets."""
     path = Path(output_path)
     path.parent.mkdir(parents=True, exist_ok=True)
     heading = escape(title)
+    header = _header(
+        market,
+        (pipeline_summary or {}).get("market"),
+        benchmark.market if benchmark else None,
+        parity.market if parity else None,
+    )
     parts = [
         '<!doctype html><html lang="en"><head><meta charset="utf-8">',
         '<meta name="viewport" content="width=device-width, initial-scale=1">',
         f"<title>{heading}</title><style>{_STYLE}</style></head><body>",
-        f"<header><div><small>TICKFORGE / LEVEL 2</small><h1>{heading}</h1></div></header><main>",
+        f"<header><div><small>{escape(header)}</small><h1>{heading}</h1></div></header><main>",
     ]
     if pipeline_summary:
         parts.append("<section><h2>Pipeline summary</h2><dl>")

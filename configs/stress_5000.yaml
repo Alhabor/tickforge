@@ -1,16 +1,18 @@
 # Prepare a full universe with "tickforge sim --symbols 5000 --shards 32 --output data/stress_5000".
 # The runner processes one date at a time. Size the thread pool for available RAM.
+market: cn_a_share
+
 data:
   data_dir: data/stress_5000
   dates: []                     # Process every populated date partition
 
 stage1:
   selected_factors: [trade_flow, order_flow, lob]  # Shared replay for all 22
-  big_order_threshold_rmb: 200000
-  small_order_threshold_rmb: 40000
+  big_order_threshold: null
+  small_order_threshold: null
   num_threads: 8               # Bound concurrent shard processing
   enable_lob: true
-  cache_atomic_1m: true         # Up to 5000 × 237 populated rows per day
+  cache_atomic_bars: true         # Up to 5000 × 237 populated rows per day
 
 stage2:
   enabled: true
@@ -23,7 +25,11 @@ stage2:
     - big_order_close_tilt
     - spread_vol_ratio
     - smart_money_imbalance
-  transforms: [winsorize_mad, cs_rank, cs_zscore, neutralize_industry_mktcap]
+  transforms: [winsorize_mad, cs_rank, cs_zscore, neutralize_exposures]
+  neutralize:
+    categorical_cols: [industry]
+    continuous_cols: []
+    log_continuous_cols: [mkt_cap]
   transform_factors: null      # Transform the full set of 30 factors
   mad_k: 3.0
 

@@ -1,7 +1,8 @@
 //! Record batches are the unit of I/O. No row conversion to dynamically typed
 //! values and no per-event allocation in the reader.
 use crate::{
-    factors::{DailyFactorRow, FactorConfig, MinuteBucket, SymbolAccumulator},
+    factors::{BarBucket, DailyFactorRow, FactorConfig, SymbolAccumulator},
+    market::MarketProfile,
     schema::*,
     Error, Result,
 };
@@ -47,8 +48,8 @@ fn column<'a, T: Array + 'static>(batch: &'a RecordBatch, name: &str) -> Result<
 }
 
 #[inline]
-fn validate_event(e: &TickEvent) -> Result<()> {
-    let valid = (0..=86_399_999).contains(&e.timestamp_ms)
+fn validate_event(e: &TickEvent, day_ms: i64) -> Result<()> {
+    let valid = (0..day_ms).contains(&e.timestamp_ms)
         && matches!(e.side, SIDE_AUCTION | SIDE_BID | SIDE_ASK)
         && match e.event_type {
             EVENT_ADD | EVENT_CANCEL => {
@@ -79,6 +80,7 @@ fn validate_event(e: &TickEvent) -> Result<()> {
 /// Return Ok(false) from the visitor to stop after the target symbol.
 pub fn visit_events(
     path: &Path,
+    day_ms: i64,
     mut visit: impl FnMut(&TickEvent) -> Result<bool>,
 ) -> Result<ReadStats> {
     let started = Instant::now();
@@ -125,7 +127,7 @@ pub fn visit_events(
                 bid_order_id: bid[i],
                 ask_order_id: ask[i],
             };
-            validate_event(&e)?;
+            validate_event(&e, day_ms)?;
             if !visit(&e)? {
                 stop = true;
                 break;
@@ -146,40 +148,31 @@ pub fn accumulate_shard(
     atomic_output: Option<(&Path, &str)>,
 ) -> Result<(Vec<DailyFactorRow>, ReadStats)> {
     let mut atomic = atomic_output
-        .map(|(path, date)| AtomicWriter::create(path, date))
+        .map(|(path, date)| AtomicWriter::create(path, date, config.market))
         .transpose()?;
     let mut rows = Vec::new();
-    let mut finish = |acc: SymbolAccumulator| -> Result<()> {
+    let mut finish = |acc: &mut SymbolAccumulator| -> Result<()> {
         let row = acc.finalize();
-        if let (Some(writer), Some(minutes)) = (&mut atomic, row.minutes) {
-            for (i, minute) in minutes.iter().enumerate().filter(|(_, m)| m.active()) {
-                writer.push(row.daily.symbol_id, i as u16, *minute)?;
+        if let (Some(writer), Some(bars)) = (&mut atomic, row.bars) {
+            for (idx, bar) in bars.iter().filter(|(_, b)| b.active()) {
+                writer.push(row.daily.symbol_id, idx, *bar)?;
             }
         }
         rows.push(row.daily);
         Ok(())
     };
-    let mut current: Option<(u32, SymbolAccumulator)> = None;
-    let mut stats = visit_events(path, |event| {
-        if current
-            .as_ref()
-            .is_some_and(|(id, _)| *id != event.symbol_id)
-        {
-            if let Some((_, acc)) = current.take() {
-                finish(acc)?;
-            }
+    let mut current = None;
+    let mut stats = visit_events(path, config.market.day_ms, |event| {
+        let acc = current.get_or_insert_with(|| SymbolAccumulator::new(event.symbol_id, config));
+        if acc.symbol_id != event.symbol_id {
+            finish(acc)?;
+            acc.reset(event.symbol_id);
         }
-        let (_, acc) = current.get_or_insert_with(|| {
-            (
-                event.symbol_id,
-                SymbolAccumulator::new(event.symbol_id, config),
-            )
-        });
         acc.push(event)?;
         Ok(true)
     })?;
     let start = Instant::now();
-    if let Some((_, acc)) = current {
+    if let Some(acc) = &mut current {
         finish(acc)?;
     }
     stats.compute += start.elapsed();
@@ -251,8 +244,13 @@ pub struct EventWriter {
 impl EventWriter {
     pub fn create(path: &Path) -> Result<Self> {
         let schema = l2_events_schema();
+        let mut inner = writer(path, schema.clone(), true)?;
+        inner.append_key_value_metadata(KeyValue::new(
+            "tickforge.schema".into(),
+            L2_EVENTS_SCHEMA_VERSION.to_owned(),
+        ));
         Ok(Self {
-            inner: writer(path, schema.clone(), true)?,
+            inner,
             schema,
             events: Vec::with_capacity(BATCH_SIZE),
         })
@@ -307,7 +305,7 @@ pub fn write_symbols(path: &Path, symbols: &[SymbolMeta]) -> Result<()> {
     let mut out = writer(path, schema.clone(), false)?;
     let cols = columns!(symbols,s =>
         UInt32Array:s.symbol_id, StringArray:s.symbol.as_str(), StringArray:s.exchange.as_str(),
-        StringArray:s.industry.as_str(), Int32Array:s.prev_close_ticks, Float64Array:s.mkt_cap_yi);
+        StringArray:s.sector.as_str(), Int32Array:s.prev_close_ticks, Float64Array:s.mkt_cap);
     out.write(&RecordBatch::try_new(schema, cols)?)?;
     out.close()?;
     Ok(())
@@ -335,9 +333,11 @@ pub fn write_daily(
     // Keep selection and thresholds with the file for reproducible reads.
     let metadata = serde_json::json!({
         "engine_version": STAGE1_ENGINE_VERSION,
+        "schema_version": STAGE1_DAILY_SCHEMA_VERSION,
+        "market": config.market,
         "factors": config.mask.names(),
-        "big_order_threshold_rmb": config.big_order_threshold_rmb,
-        "small_order_threshold_rmb": config.small_order_threshold_rmb,
+        "big_order_threshold": config.big_order_threshold,
+        "small_order_threshold": config.small_order_threshold,
     });
     out.append_key_value_metadata(KeyValue::new(
         "tickforge.stage1".into(),
@@ -364,40 +364,50 @@ pub fn write_daily(
 
 fn atomic_batch(
     date: &str,
-    rows: &[(u32, u16, MinuteBucket)],
+    rows: &[(u32, u32, BarBucket)],
     schema: SchemaRef,
 ) -> Result<RecordBatch> {
     let mut cols = vec![dates(date, rows.len())];
     cols.extend(columns!(rows,r =>
-        UInt32Array:r.0, UInt16Array:r.1, Float64Array:r.2.trade.open, Float64Array:r.2.trade.high,
+        UInt32Array:r.0, UInt32Array:r.1, Float64Array:r.2.trade.open, Float64Array:r.2.trade.high,
         Float64Array:r.2.trade.low, Float64Array:r.2.trade.close, Int64Array:r.2.trade.volume,
         Float64Array:r.2.trade.amount, Float64Array:r.2.trade.active_buy_amt,
         Float64Array:r.2.trade.active_sell_amt, Float64Array:r.2.trade.big_buy_amt,
         Float64Array:r.2.trade.big_sell_amt, UInt32Array:r.2.trade.n_trades as u32,
         UInt32Array:r.2.n_orders, UInt32Array:r.2.n_cancels, Int64Array:r.2.cancel_vol,
         Int64Array:r.2.add_vol, Float64Array:r.2.end_bid1, Float64Array:r.2.end_ask1,
-        Int64Array:r.2.end_bid1_vol, Int64Array:r.2.end_ask1_vol, Float64Array:r.2.minute_ofi_l1,
+        Int64Array:r.2.end_bid1_vol, Int64Array:r.2.end_ask1_vol, Float64Array:r.2.bucket_ofi_l1,
         Float64Array:r.2.avg_spread_bps()));
     Ok(RecordBatch::try_new(schema, cols)?)
+}
+
+fn atomic_writer(path: &Path, market: &MarketProfile) -> Result<ArrowWriter<File>> {
+    let mut out = writer(path, atomic_bars_schema(), false)?;
+    out.append_key_value_metadata(KeyValue::new(
+        "tickforge.schema".into(),
+        ATOMIC_BARS_SCHEMA_VERSION.to_owned(),
+    ));
+    out.append_key_value_metadata(KeyValue::new("tickforge.market".into(), market.to_json()?));
+    Ok(out)
 }
 
 struct AtomicWriter<'a> {
     inner: ArrowWriter<File>,
     date: &'a str,
-    batch: Vec<(u32, u16, MinuteBucket)>,
+    batch: Vec<(u32, u32, BarBucket)>,
 }
 
 impl<'a> AtomicWriter<'a> {
-    fn create(path: &Path, date: &'a str) -> Result<Self> {
+    fn create(path: &Path, date: &'a str, market: &MarketProfile) -> Result<Self> {
         Ok(Self {
-            inner: writer(path, atomic_1m_schema(), false)?,
+            inner: atomic_writer(path, market)?,
             date,
             batch: Vec::new(),
         })
     }
 
-    fn push(&mut self, id: u32, minute: u16, bucket: MinuteBucket) -> Result<()> {
-        self.batch.push((id, minute, bucket));
+    fn push(&mut self, id: u32, idx: u32, bucket: BarBucket) -> Result<()> {
+        self.batch.push((id, idx, bucket));
         if self.batch.len() == BATCH_SIZE {
             self.flush()?;
         }
@@ -407,7 +417,7 @@ impl<'a> AtomicWriter<'a> {
     fn flush(&mut self) -> Result<()> {
         if !self.batch.is_empty() {
             self.inner
-                .write(&atomic_batch(self.date, &self.batch, atomic_1m_schema())?)?;
+                .write(&atomic_batch(self.date, &self.batch, atomic_bars_schema())?)?;
             self.inner.flush()?;
             self.batch.clear();
         }
@@ -447,9 +457,13 @@ impl AtomicCursor {
     }
 }
 
-fn merge_group(inputs: impl Iterator<Item = PathBuf>, output: &Path) -> Result<()> {
-    let schema = atomic_1m_schema();
-    let mut out = writer(output, schema.clone(), false)?;
+fn merge_group(
+    inputs: impl Iterator<Item = PathBuf>,
+    output: &Path,
+    market: &MarketProfile,
+) -> Result<()> {
+    let schema = atomic_bars_schema();
+    let mut out = atomic_writer(output, market)?;
     let mut cursors = Vec::new();
     let mut heap = BinaryHeap::new();
     for path in inputs {
@@ -466,7 +480,7 @@ fn merge_group(inputs: impl Iterator<Item = PathBuf>, output: &Path) -> Result<(
             cursors.push(cursor);
         }
     }
-    // A symbol occurs in only one shard. Its minutes are already sorted, so
+    // A symbol occurs in only one shard. Its bars are already sorted, so
     // each contiguous range can be passed to Arrow as a zero-copy slice.
     while let Some(Reverse((id, index))) = heap.pop() {
         let cursor = &mut cursors[index];
@@ -491,6 +505,7 @@ pub(crate) fn merge_atomic(
     mut count: usize,
     threads: usize,
     path: &Path,
+    market: &MarketProfile,
 ) -> Result<()> {
     let fan_in = threads.clamp(2, 16);
     let mut pass = 0;
@@ -501,7 +516,7 @@ pub(crate) fn merge_atomic(
             if inputs.len() == 1 {
                 fs::rename(atomic_part(dir, pass, start), output)?;
             } else {
-                merge_group(inputs.clone(), &output)?;
+                merge_group(inputs.clone(), &output, market)?;
                 for input in inputs {
                     fs::remove_file(input)?;
                 }

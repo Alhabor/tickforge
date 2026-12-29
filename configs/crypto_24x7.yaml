@@ -1,0 +1,23 @@
+# tickforge sim --market crypto_24x7 --output data/crypto_24x7
+# tickforge run --config configs/crypto_24x7.yaml
+market: crypto_24x7
+data:
+  data_dir: data/crypto_24x7
+  dates: []
+
+stage1:
+  selected_factors: null
+  big_order_threshold: null
+  small_order_threshold: null
+  cache_atomic_bars: true
+
+stage2:
+  enabled: true
+  # Use all built-in factors and the profile's default exposures.
+  transforms: [winsorize_mad, cs_rank, cs_zscore, neutralize_exposures]
+  neutralize:
+    continuous_cols: []
+
+diagnostics:
+  enabled: true
+  report_path: reports/crypto_24x7.html

@@ -7,6 +7,7 @@ import pytest
 
 from tickforge.baselines.pandas_ref import compute_stage1_pandas
 from tickforge.baselines.polars_engine import compute_stage1_polars
+from tickforge.market import MarketProfile
 
 DATE = "2026-01-05"
 AM = 34_200_000
@@ -105,10 +106,10 @@ def test_replay_and_atomic_ofi(sweep, tmp_path):
     assert all(s["biz_seq"] >= 4 and s["bids"][0][0] < s["asks"][0][0] for s in snaps)
     assert snaps[-1]["bids"][0] == pytest.approx((10.0, 40))
     assert snaps[-1]["asks"][0] == pytest.approx((10.04, 50))
-    atomic = tmp_path / "minute.parquet"
+    atomic = tmp_path / "atomic_bars.parquet"
     _core.run_stage1_day([str(sweep)], DATE, str(tmp_path / "daily.parquet"), str(atomic))
     bar = pl.read_parquet(atomic).row(0, named=True)
-    assert (bar["minute_ofi_l1"], bar["cancel_vol"], bar["volume"]) == (40, 27, 140)
+    assert (bar["bucket_ofi_l1"], bar["cancel_vol"], bar["volume"]) == (40, 27, 140)
 
 
 @pytest.mark.parametrize("engine", ["pandas", "rust"])
@@ -172,7 +173,7 @@ def test_partial_fill_cancel_clamping_and_depleted_id(tmp_path, engine):
 
 
 @pytest.mark.parametrize("engine", ["pandas", "polars", "rust"])
-def test_session_edges_and_sparse_minute_returns(tmp_path, engine):
+def test_session_edges_and_sparse_bucket_returns(tmp_path, engine):
     path = shard(
         tmp_path,
         [
@@ -186,7 +187,7 @@ def test_session_edges_and_sparse_minute_returns(tmp_path, engine):
             trade(53_820_000, 1, 500_000, 10),
         ],
     )
-    row = _daily(engine, path, big_order_threshold_rmb=200.0, small_order_threshold_rmb=110.0)
+    row = _daily(engine, path, big_order_threshold=200.0, small_order_threshold=110.0)
     assert (row["open"], row["high"], row["low"], row["close"]) == (10, 12, 10, 10)
     assert (row["n_trades"], row["total_amount"], row["total_volume"]) == (5, 352, 34)
     assert row["big_order_net_ratio"] == pytest.approx(200 / 352)
@@ -268,3 +269,23 @@ def test_market_order_consumes_fills_without_changing_displayed_ask(tmp_path, en
     assert row["rel_quoted_spread_bps"] == pytest.approx(0.02 / 10.01 * 1e4)
     # The best ask stays at 100 shares while the bid moves 100 -> 200 -> 160.
     assert row["queue_imbalance_l1"] == pytest.approx((0 + 100 / 300 + 60 / 260) / 3)
+
+
+def test_second_bars_keep_uint32_indices_and_fractional_notional(tmp_path):
+    from tickforge import _core
+
+    market = MarketProfile.preset("crypto_24x7").model_copy(update={"bar_interval_ms": 1000})
+    path = shard(tmp_path, [trade(0, 1, 500_000_000, 2), trade(86_399_999, 2, 600_000_000, 3)])
+    bars = tmp_path / "bars.parquet"
+    _core.run_stage1_day(
+        [str(path)],
+        DATE,
+        str(tmp_path / "daily.parquet"),
+        atomic_bars_output_path=str(bars),
+        market_json=market.to_rust_json(),
+    )
+    active = pl.read_parquet(bars).filter(pl.col("n_trades") > 0)
+    assert active.schema["bucket_idx"] == pl.UInt32
+    assert active["bucket_idx"].to_list() == [0, 86_399]
+    assert active["volume"].to_list() == [2, 3]
+    assert active["amount"].to_list() == pytest.approx([10.0, 18.0])

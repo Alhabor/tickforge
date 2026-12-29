@@ -15,7 +15,7 @@ concurrency:
 
 jobs:
   rust:
-    name: Rust Core (fmt & test)
+    name: Rust Core (fmt, test & clippy)
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -29,8 +29,7 @@ jobs:
       - name: Cache Cargo artifacts
         uses: Swatinem/rust-cache@v2
 
-      - name: Check Rust formatting (optional)
-        continue-on-error: true
+      - name: Check Rust formatting
         run: cargo fmt --all -- --check
 
       - name: Run Rust core tests & clippy
@@ -38,14 +37,23 @@ jobs:
           cargo test -p tickforge-core
           cargo clippy -p tickforge-core --all-targets -- -D warnings
 
-  python:
-    name: Python ${{ matrix.python }} release wheel, parity & Ruff
+  cross-platform:
+    name: ${{ matrix.os }} · Python ${{ matrix.python }} · wheel, pytest & multi-market parity
     strategy:
+      fail-fast: false
       matrix:
-        python: ["3.11", "3.12"]
-    runs-on: ubuntu-latest
+        include:
+          - os: ubuntu-latest
+            python: "3.11"
+          - os: ubuntu-latest
+            python: "3.12"
+          - os: macos-latest
+            python: "3.12"
+          - os: windows-latest
+            python: "3.12"
+    runs-on: ${{ matrix.os }}
     env:
-      VIRTUAL_ENV: ${{ github.workspace }}/.venv
+      PYTHONUTF8: "1"
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -67,30 +75,48 @@ jobs:
           python-version: ${{ matrix.python }}
 
       - name: Build and install the release wheel
+        shell: bash
         run: |
           uv venv --python "${{ matrix.python }}" .venv
-          uv pip install --python .venv/bin/python "maturin>=1.7,<2"
-          .venv/bin/maturin build --release --interpreter .venv/bin/python
-          uv pip install --python .venv/bin/python target/wheels/*.whl pytest ruff
+          if [[ "${{ runner.os }}" == "Windows" ]]; then
+            VENV_BIN=".venv/Scripts"
+            VENV_PY=".venv/Scripts/python.exe"
+          else
+            VENV_BIN=".venv/bin"
+            VENV_PY=".venv/bin/python"
+          fi
+          echo "VENV_BIN=$VENV_BIN" >> "$GITHUB_ENV"
+          echo "VENV_PY=$VENV_PY" >> "$GITHUB_ENV"
+          uv pip install --python "$VENV_PY" "maturin>=1.7,<2"
+          "$VENV_BIN/maturin" build --release --interpreter "$VENV_PY"
+          uv pip install --python "$VENV_PY" target/wheels/*.whl pytest ruff
 
       - name: Lint Python with Ruff
-        run: .venv/bin/ruff check python tests
+        shell: bash
+        run: "$VENV_BIN/ruff" check python tests examples
 
-      - name: Run pytest suite
-        run: .venv/bin/pytest
+      - name: Run full pytest suite
+        shell: bash
+        run: "$VENV_BIN/pytest"
 
-      - name: Numerical parity gate (Rust One-Pass vs Pandas golden reference)
+      - name: Multi-market numerical parity gate (cn_a_share & crypto_24x7)
+        shell: bash
         run: |
-          .venv/bin/tickforge sim \
-            --date 2025-03-03 \
-            --symbols 20 \
-            --events-per-symbol 2000 \
-            --shards 4 \
-            --output /tmp/tickforge_ci_data \
-            --seed 42
-          .venv/bin/tickforge parity \
-            --data-dir /tmp/tickforge_ci_data \
-            --date 2025-03-03 \
-            --symbols 20 \
-            --atol 1e-7 \
-            --rtol 1e-6
+          CI_DATA="${RUNNER_TEMP}/tickforge_ci_data"
+          for market in cn_a_share crypto_24x7; do
+            "$VENV_BIN/tickforge" sim \
+              --market "$market" \
+              --date 2025-03-03 \
+              --symbols 20 \
+              --events-per-symbol 2000 \
+              --shards 4 \
+              --output "$CI_DATA/$market" \
+              --seed 42
+            "$VENV_BIN/tickforge" parity \
+              --market "$market" \
+              --data-dir "$CI_DATA/$market" \
+              --date 2025-03-03 \
+              --symbols 20 \
+              --atol 1e-7 \
+              --rtol 1e-6
+          done

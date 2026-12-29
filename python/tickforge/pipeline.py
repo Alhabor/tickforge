@@ -10,12 +10,11 @@ from typing import Any
 
 import polars as pl
 
-from .adapters import DataAdapter, PartitionedParquetAdapter
+from .adapters import PartitionedParquetAdapter
 from .config import PipelineConfig, canonical_date, date_lock
+from .contracts import STAGE1_ENGINE_VERSION, FeedAdapterProtocol
 from .factors.diagnostics import aggregate_diagnostics, evaluate_factors
 from .factors.stage2 import run_stage2_day
-
-STAGE1_ENGINE_VERSION = "0.1.0-v2"
 
 
 def _stage1_engine_version() -> str:
@@ -60,14 +59,10 @@ def _cache_hit(path: Path, inputs: dict[str, Any], outputs: list[Path]) -> dict[
 
 
 class PipelineRunner:
-    def __init__(self, config: PipelineConfig, adapter: DataAdapter | None = None) -> None:
+    def __init__(self, config: PipelineConfig, adapter: FeedAdapterProtocol | None = None) -> None:
         self.config = config
         self.data_dir = config.data.data_dir
         self.adapter = adapter or PartitionedParquetAdapter(self.data_dir)
-
-    def _stage1(self, date: str, daily: Path, atomic: Path | None, force: bool) -> dict[str, Any]:
-        with date_lock(self.data_dir, date):
-            return self._stage1_locked(date, daily, atomic, force)
 
     def _stage1_locked(
         self, date: str, daily: Path, atomic: Path | None, force: bool
@@ -78,14 +73,17 @@ class PipelineRunner:
             raise FileNotFoundError(f"No raw shards for {date} under {self.data_dir}")
         settings = {
             "selected_factors": cfg.factor_names,
-            "big_order_threshold_rmb": cfg.big_order_threshold_rmb,
-            "small_order_threshold_rmb": cfg.small_order_threshold_rmb,
-            "enable_lob": True if self.config.needs_lob_minutes else cfg.enable_lob,
+            "big_order_threshold": cfg.big_order_threshold,
+            "small_order_threshold": cfg.small_order_threshold,
+            "enable_lob": True if self.config.needs_lob_bars else cfg.enable_lob,
         }
+        market_json = self.config.market.to_rust_json()
         inputs = {
             "shards": [_file_state(p) for p in paths],
             "settings": settings,
-            "stage1_engine_version": _stage1_engine_version(),
+            "market": market_json,
+            "stage1_engine_version": STAGE1_ENGINE_VERSION,
+            "native_engine_version": _stage1_engine_version(),
         }
         outputs = [daily] + ([atomic] if atomic is not None else [])
         cache = daily.with_name(f".{daily.stem}.cache.json")
@@ -103,7 +101,8 @@ class PipelineRunner:
                 shard_paths=[str(p) for p in paths],
                 date=date,
                 daily_output_path=str(tmp / "daily.parquet"),
-                atomic_1m_output_path=str(tmp / "atomic.parquet") if atomic else None,
+                atomic_bars_output_path=str(tmp / "atomic.parquet") if atomic else None,
+                market_json=market_json,
                 num_threads=cfg.num_threads,
                 **settings,
             )
@@ -117,7 +116,7 @@ class PipelineRunner:
                 cached=False,
                 date=date,
                 daily_output_path=str(daily),
-                atomic_1m_output_path=str(atomic) if cfg.cache_atomic_1m else None,
+                atomic_bars_output_path=str(atomic) if cfg.cache_atomic_bars else None,
             )
             payload = {
                 "inputs": inputs,
@@ -149,36 +148,45 @@ class PipelineRunner:
             stage2 = cfg.stage2
             filename = f"date={day}.parquet"
             daily = self.data_dir / "stage1_daily" / filename
-            with TemporaryDirectory(dir=self.data_dir) as scratch:
+            # Read both outputs under the publishing lock to keep the market and day consistent.
+            with date_lock(self.data_dir, day), TemporaryDirectory(dir=self.data_dir) as scratch:
                 atomic = None
-                if cfg.stage1.cache_atomic_1m:
-                    atomic = self.data_dir / "atomic_1m" / filename
+                if cfg.stage1.cache_atomic_bars:
+                    atomic = self.data_dir / "atomic_bars" / filename
                     result.atomic_paths.append(atomic)
                 elif stage2.needs_atomic:
-                    atomic = Path(scratch) / "minutes.parquet"
-                stats = self._stage1(day, daily, atomic, force)
+                    atomic = Path(scratch) / "bars.parquet"
+                stats = self._stage1_locked(day, daily, atomic, force)
                 result.stage1_results.append(stats)
                 result.daily_paths.append(daily)
                 panel = pl.read_parquet(daily, hive_partitioning=False)
                 if stage2.enabled:
                     symbols = None
-                    neutralize = "neutralize_industry_mktcap"
-                    if neutralize in stage2.transforms:
+                    neutralize = {"neutralize_exposures", "neutralize_industry_mktcap"}
+                    exposures = stage2.neutralize
+                    required = set(
+                        exposures.categorical_cols
+                        + exposures.continuous_cols
+                        + exposures.log_continuous_cols
+                    )
+                    if neutralize.intersection(stage2.transforms) and required.difference(
+                        panel.columns
+                    ):
                         try:
                             symbols = self.adapter.load_symbols(day)
                         except FileNotFoundError:
                             warnings.warn(
-                                f"No symbols metadata for {day}, skipping industry/cap neutralization",
+                                f"No symbols metadata for {day}, skipping exposure neutralization",
                                 stacklevel=2,
                             )
-                            transforms = [t for t in stage2.transforms if t != neutralize]
+                            transforms = [t for t in stage2.transforms if t not in neutralize]
                             stage2 = stage2.model_copy(update={"transforms": transforms})
                     bars = (
                         pl.read_parquet(atomic, hive_partitioning=False)
                         if stage2.needs_atomic
                         else None
                     )
-                    panel = run_stage2_day(panel, bars, symbols, stage2)
+                    panel = run_stage2_day(panel, bars, symbols, stage2, market=cfg.market)
                     del bars
                     output = self.data_dir / "stage2_panel" / filename
                     output.parent.mkdir(parents=True, exist_ok=True)
@@ -206,6 +214,7 @@ class PipelineRunner:
             result.report_path = generate_html_report(
                 target,
                 diagnostics=result.diagnostics,
+                market=cfg.market,
                 pipeline_summary={
                     "Dates": ", ".join(result.dates),
                     "Cached Stage 1 days": len(result.cached_dates),

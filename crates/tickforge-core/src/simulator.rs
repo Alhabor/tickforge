@@ -3,8 +3,8 @@
 use crate::{
     engine::thread_pool,
     io::{self, EventWriter},
+    market::{MarketProfile, MAX_LOB_DEPTH},
     schema::*,
-    session::*,
     Error, Result,
 };
 use rand::{Rng, SeedableRng};
@@ -18,9 +18,8 @@ use std::{
     time::Instant,
 };
 
-const FEN: i32 = 100;
-const OPEN_EVENTS: usize = 13;
-const INDUSTRIES: [&str; 8] = [
+const SEED_EVENTS: usize = 2 * MAX_LOB_DEPTH;
+const SECTORS: [&str; 8] = [
     "Bank",
     "Tech",
     "Consumer",
@@ -60,24 +59,60 @@ fn normals(rng: &mut ChaCha8Rng) -> (f64, f64) {
     (radius * s, radius * c)
 }
 
-fn symbol(index: usize, seed: u64) -> SymbolMeta {
-    let (id, exchange) = if index.is_multiple_of(2) {
-        ((index / 2 + 1) as u32, "SZ")
-    } else {
-        (600_000 + (index / 2) as u32, "SH")
+fn symbol(index: usize, seed: u64, profile: &MarketProfile) -> SymbolMeta {
+    let ordinal = (index + 1) as u32;
+    let (id, symbol, exchange, anchor, cap_base) = match profile.name.as_str() {
+        "cn_a_share" => {
+            let (id, exchange) = if index.is_multiple_of(2) {
+                ((index / 2 + 1) as u32, "SZ")
+            } else {
+                (600_000 + (index / 2) as u32, "SH")
+            };
+            (id, format!("{id:06}.{exchange}"), exchange, 16.5, 19e9)
+        }
+        "us_equity" => (ordinal, format!("US{ordinal:04}.US"), "US", 95., 45e9),
+        "hk_equity" => (ordinal, format!("{ordinal:05}.HK"), "HK", 42., 30e9),
+        "crypto_24x7" => (
+            ordinal,
+            format!("PAIR{ordinal:04}-USDT"),
+            "USDT",
+            2400.,
+            4e9,
+        ),
+        "cn_futures" => (ordinal, format!("FUT{ordinal:04}.CFX"), "CFX", 3600., 10e9),
+        _ => (
+            ordinal,
+            format!("SYM{ordinal:04}.{}", profile.symbol_suffix),
+            profile.symbol_suffix.as_str(),
+            100.,
+            10e9,
+        ),
+    };
+    let sectors: &[&str] = match profile.name.as_str() {
+        "crypto_24x7" => &["Layer 1", "Layer 2", "DeFi", "Infrastructure", "Payments"],
+        "cn_futures" => &[
+            "Equity index",
+            "Government bond",
+            "Metals",
+            "Agriculture",
+            "Energy",
+        ],
+        _ => &SECTORS,
     };
     let mut rng = stream(seed, 0, id);
     let (price, cap) = normals(&mut rng);
+    let step = profile.price_tick_step;
+    let max_steps = i32::MAX / step;
+    let units = anchor * (0.68 * price).exp().clamp(0.22, 5.0);
+    let steps = (units / profile.price(step)).round() as i32;
+    let steps = steps.clamp(60.min(max_steps), (max_steps - 5).max(60.min(max_steps)));
     SymbolMeta {
         symbol_id: id,
-        symbol: format!("{id:06}.{exchange}"),
+        symbol,
         exchange: exchange.into(),
-        industry: INDUSTRIES[rng.gen_range(0..8)].into(),
-        prev_close_ticks: (1650.0 * (0.68 * price).exp())
-            .round()
-            .clamp(350.0, 28000.0) as i32
-            * FEN,
-        mkt_cap_yi: (190.0 * (1.12 * cap).exp()).clamp(20.0, 5000.0),
+        sector: sectors[rng.gen_range(0..sectors.len())].into(),
+        prev_close_ticks: steps * step,
+        mkt_cap: cap_base * (1.12 * cap).exp().clamp(0.1, 30.),
     }
 }
 
@@ -98,6 +133,9 @@ struct Expiry {
 
 struct Market<'a> {
     writer: &'a mut EventWriter,
+    profile: &'a MarketProfile,
+    session_end: i64,
+    max_lots: i64,
     rng: ChaCha8Rng,
     alpha: f64,
     id: u32,
@@ -181,41 +219,52 @@ impl Market<'_> {
     }
 
     fn opening(&mut self) -> Result<()> {
-        for depth in 1..=5 {
+        let start = self.profile.sessions[0].start_ms;
+        let pre = self.profile.pre_open_start_ms.unwrap_or(start);
+        // Keep the auction entirely before trading where the window allows.
+        let clearing = pre + (i128::from(start - pre) * 2 / 3) as i64;
+        for depth in 1..=MAX_LOB_DEPTH as i64 {
             for side in [SIDE_BID, SIDE_ASK] {
-                self.time =
-                    CALL_OPEN_START + (self.seq as i64) * 50_000 + self.rng.gen_range(0..35_000);
-                let price = self.close
-                    + if side == SIDE_BID {
-                        -depth * FEN
-                    } else {
-                        depth * FEN
-                    };
-                let volume = self.rng.gen_range(25..=180) * 100;
+                self.time = pre
+                    + (i128::from(clearing - pre) * i128::from(self.seq)
+                        / (SEED_EVENTS + 2) as i128) as i64;
+                let delta = depth * i64::from(self.profile.price_tick_step);
+                let price =
+                    self.offset_price(self.close, if side == SIDE_BID { -delta } else { delta });
+                let volume = self.size(price, 0.15);
                 self.rest(side, price, volume)?;
             }
         }
-        // The two auction orders exactly offset each other at the clearing price.
-        self.time = CALL_MATCH - 45_000;
-        let qty = self.rng.gen_range(50..=800) * 100;
-        let bid = self.add(SIDE_BID, self.close, qty)?;
-        self.time = CALL_MATCH - 10_000;
-        let ask = self.add(SIDE_ASK, self.close, qty)?;
-        self.time = CALL_MATCH;
-        self.trade(SIDE_AUCTION, self.close, qty, bid, ask)
+        if self.profile.pre_open_start_ms.is_some() {
+            let qty = self.size(self.close, 0.5);
+            self.time = pre.max(clearing - 45_000).max(self.time);
+            let bid = self.add(SIDE_BID, self.close, qty)?;
+            self.time = pre.max(clearing - 10_000).max(self.time);
+            let ask = self.add(SIDE_ASK, self.close, qty)?;
+            self.time = clearing;
+            self.trade(SIDE_AUCTION, self.close, qty, bid, ask)?;
+        }
+        Ok(())
+    }
+
+    fn offset_price(&self, price: i32, delta: i64) -> i32 {
+        (i64::from(price) + delta).clamp(self.lower.into(), self.upper.into()) as i32
     }
 
     fn size(&mut self, price: i32, big_prob: f64) -> i64 {
+        let p = self.profile;
+        let cost = p.notional(price, p.lot_size);
         let draw = self.rng.gen::<f64>();
+        let small = p.small_order_threshold;
+        let big = p.big_order_threshold;
         let amount = if draw < big_prob {
-            self.rng.gen_range(235_000..750_000)
+            big * self.rng.gen_range(1.175..3.75)
         } else if draw < 0.76 {
-            self.rng.gen_range(2_000..39_000)
+            small * self.rng.gen_range(0.05..0.975)
         } else {
-            self.rng.gen_range(40_000..190_000)
+            small + (big - small).max(0.) * self.rng.gen_range(0.0..0.94)
         };
-        // One board lot costs price_ticks / 100 RMB.
-        (amount * 100_i64 / price as i64).max(1) * 100
+        ((amount / cost) as i64).clamp(1, self.max_lots) * p.lot_size
     }
 
     fn passive(&mut self) -> Result<()> {
@@ -228,11 +277,14 @@ impl Market<'_> {
         } else {
             SIDE_ASK
         };
+        let step = i64::from(self.profile.price_tick_step);
         let bid = self
             .best(SIDE_BID)
-            .unwrap_or_else(|| self.best(SIDE_ASK).unwrap_or(self.close) - FEN);
-        let ask = self.best(SIDE_ASK).unwrap_or(bid + FEN);
-        let gap = (ask - bid) / FEN;
+            .unwrap_or_else(|| self.offset_price(self.best(SIDE_ASK).unwrap_or(self.close), -step));
+        let ask = self
+            .best(SIDE_ASK)
+            .unwrap_or_else(|| self.offset_price(bid, step));
+        let gap = i64::from(ask - bid) / step;
         let offset = if gap > 1 && self.rng.gen_bool(0.55) {
             -(gap / 2)
         } else if self.rng.gen_bool(0.36) {
@@ -241,16 +293,15 @@ impl Market<'_> {
             self.rng.gen_range(1..=5)
         };
         let price = if side == SIDE_BID {
-            bid - offset * FEN
+            self.offset_price(bid, -offset * step)
         } else {
-            ask + offset * FEN
+            self.offset_price(ask, offset * step)
         };
-        let price = price.clamp(self.lower, self.upper);
         let qty = self.size(price, 0.125);
         let id = self.rest(side, price, qty)?;
         if self.rng.gen_bool(0.43) {
-            let time = self.time + self.rng.gen_range(50..=30_000);
-            if is_continuous(time) {
+            let time = self.time.saturating_add(self.rng.gen_range(50..=30_000));
+            if time < self.session_end {
                 self.expiries.push(Reverse(Expiry {
                     time,
                     id,
@@ -354,28 +405,38 @@ impl Market<'_> {
 
     fn run(&mut self, count: usize) -> Result<()> {
         self.opening()?;
-        let duration = (AM_END - AM_START + PM_END - PM_START) as f64;
-        let step = duration / (count - OPEN_EVENTS).max(1) as f64;
-        while (self.seq as usize) < count {
-            let remaining = count - self.seq as usize;
-            let offset = ((self.seq as usize - OPEN_EVENTS) as f64 + self.rng.gen::<f64>()) * step;
-            let time = if (offset as i64) < AM_END - AM_START {
-                AM_START + offset as i64
-            } else {
-                PM_START + offset as i64 - (AM_END - AM_START)
-            };
-            if self.expire(time)? {
-                continue;
-            }
-            self.time = time;
-            if remaining >= 3
-                && !self.bids.is_empty()
-                && !self.asks.is_empty()
-                && self.rng.gen_bool(0.375)
-            {
-                self.sweep(remaining)?;
-            } else {
-                self.passive()?;
+        let opening = self.seq as usize;
+        let sessions = &self.profile.sessions;
+        let duration: i64 = sessions.iter().map(|s| s.end_ms - s.start_ms).sum();
+        let mut elapsed = 0;
+        for session in sessions {
+            let length = session.end_ms - session.start_ms;
+            elapsed += length;
+            // Cumulative integer budgets avoid rounding drift and prevent a
+            // multi-fill sweep from using up the next session's allowance.
+            let end =
+                opening + ((count - opening) as u128 * elapsed as u128 / duration as u128) as usize;
+            let first = self.seq as usize;
+            self.session_end = session.end_ms;
+            self.expiries.clear();
+            while (self.seq as usize) < end {
+                let remaining = end - self.seq as usize;
+                let offset = (self.seq as usize - first) as f64 + self.rng.gen::<f64>();
+                let time = session.start_ms
+                    + ((offset * length as f64 / (end - first) as f64) as i64).min(length - 1);
+                if self.expire(time)? {
+                    continue;
+                }
+                self.time = time;
+                if remaining >= 3
+                    && !self.bids.is_empty()
+                    && !self.asks.is_empty()
+                    && self.rng.gen_bool(0.375)
+                {
+                    self.sweep(remaining)?;
+                } else {
+                    self.passive()?;
+                }
             }
         }
         Ok(())
@@ -388,21 +449,33 @@ fn simulate(
     seed: u64,
     day: u64,
     count: usize,
+    profile: &MarketProfile,
 ) -> Result<(u32, f64)> {
     let mut rng = stream(seed, day, s.symbol_id);
     let (alpha, noise) = normals(&mut rng);
     let close = s.prev_close_ticks;
-    let limit = |percent| ((close / FEN * percent + 50) / 100) * FEN;
+    let step = profile.price_tick_step;
+    let max_steps = i32::MAX / step;
+    let (lower, upper) = if let Some(pct) = profile.price_limit_pct {
+        let units = f64::from(close / step);
+        let limit = |factor: f64| ((units * factor).round() as i32).clamp(1, max_steps) * step;
+        (limit(1. - pct), limit(1. + pct))
+    } else {
+        (step, max_steps * step)
+    };
     let mut market = Market {
         writer,
         rng,
         alpha,
         id: s.symbol_id,
         seq: 0,
-        time: CALL_OPEN_START,
+        profile,
+        session_end: 0,
+        max_lots: (i64::MAX / profile.lot_size / count as i64).max(1),
+        time: 0,
         close,
-        lower: limit(90),
-        upper: limit(110),
+        lower,
+        upper,
         bids: Levels::new(),
         asks: Levels::new(),
         expiries: BinaryHeap::new(),
@@ -455,7 +528,9 @@ fn publish(
             let src = staging.0.join(dest.file_name().unwrap());
             let restore = if dest.try_exists()? {
                 let backup = staging.0.join(format!("backup-{i}"));
-                fs::hard_link(dest, &backup)?;
+                if fs::hard_link(dest, &backup).is_err() {
+                    fs::copy(dest, &backup)?;
+                }
                 (backup, dest.to_owned())
             } else {
                 (dest.to_owned(), src.clone())
@@ -501,7 +576,9 @@ pub fn generate_synthetic_day(
     seed: u64,
     num_threads: Option<usize>,
     overwrite: bool,
+    market: &MarketProfile,
 ) -> Result<SyntheticDay> {
+    market.validate()?;
     let started = Instant::now();
     if date.len() != 10
         || !date.bytes().enumerate().all(|(i, b)| {
@@ -516,9 +593,20 @@ pub fn generate_synthetic_day(
             "Expected a date in YYYY-MM-DD format".into(),
         ));
     }
-    if !(1..=800_000).contains(&num_symbols) || num_shards == 0 || events_per_symbol < OPEN_EVENTS {
+    let min_events = SEED_EVENTS
+        + if market.pre_open_start_ms.is_some() {
+            3
+        } else {
+            0
+        };
+    if !(1..=800_000).contains(&num_symbols)
+        || num_shards == 0
+        || events_per_symbol < min_events
+        || events_per_symbol > i64::MAX as usize
+        || num_symbols.checked_mul(events_per_symbol).is_none()
+    {
         return Err(Error::Invalid(
-            "Expected 1..800000 symbols, positive shards and at least 13 events per symbol".into(),
+            format!("Expected 1..800000 symbols, positive shards and at least {min_events} events per symbol within integer limits"),
         ));
     }
     let raw_root = output_dir.join("raw");
@@ -530,7 +618,7 @@ pub fn generate_synthetic_day(
     let day = date.bytes().fold(0xcbf29ce484222325u64, |v, b| {
         (v ^ b as u64).wrapping_mul(0x100000001b3)
     });
-    let mut symbols: Vec<_> = (0..num_symbols).map(|i| symbol(i, seed)).collect();
+    let mut symbols: Vec<_> = (0..num_symbols).map(|i| symbol(i, seed, market)).collect();
     symbols.sort_unstable_by_key(|s| s.symbol_id);
     let shard_paths: Vec<_> = (0..num_shards)
         .map(|i| raw.join(format!("shard={i:04}.parquet")))
@@ -548,7 +636,14 @@ pub fn generate_synthetic_day(
                 let mut writer = EventWriter::create(&path)?;
                 let mut returns = Vec::with_capacity(group.len());
                 for s in group {
-                    returns.push(simulate(&mut writer, s, seed, day, events_per_symbol)?);
+                    returns.push(simulate(
+                        &mut writer,
+                        s,
+                        seed,
+                        day,
+                        events_per_symbol,
+                        market,
+                    )?);
                 }
                 writer.close()?;
                 Ok((returns, fs::metadata(path)?.len()))

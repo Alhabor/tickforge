@@ -4,13 +4,13 @@ build-backend = "maturin"
 
 [project]
 name = "tickforge"
-version = "0.1.0"
-description = "Production-grade A-share Level-2 tick-by-tick high-frequency factor computation engine (Rust One-Pass + LOB Replay + Python/Polars)"
+version = "0.2.0"
+description = "Market-agnostic high-performance tick & order-book factor computation engine (Rust One-Pass + Deterministic L2/L3 LOB Replay + Polars)"
 readme = "README.md"
 license = { text = "MIT" }
 requires-python = ">=3.11,<3.14"
 authors = [{ name = "Alhabor" }]
-keywords = ["quant", "a-share", "level2", "high-frequency", "orderbook", "rust", "polars", "alpha-factors"]
+keywords = ["quant", "market-microstructure", "level2", "high-frequency", "orderbook", "rust", "polars", "alpha-factors", "equities", "crypto", "futures"]
 dependencies = [
     "polars>=1.18,<3.0",
     "pyarrow>=18.0",
@@ -21,6 +21,7 @@ dependencies = [
     "typer>=0.12",
     "rich>=13.9",
     "psutil>=6.0",
+    "tzdata>=2024.1",
 ]
 
 [project.optional-dependencies]

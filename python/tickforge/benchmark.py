@@ -16,6 +16,7 @@ import psutil
 
 from .baselines import ALL_BUILTIN_FACTORS, TRADE_FACTORS
 from .baselines.polars_engine import POLARS_SUPPORTED_FACTORS
+from .market import MarketProfile
 
 
 @dataclass
@@ -42,6 +43,7 @@ class BenchmarkReport:
     engine_comparison: list[EngineBenchRow]
     shared_io_scaling: list[EngineBenchRow]
     thread_scaling: list[EngineBenchRow]
+    market: str
     stress_test: EngineBenchRow | None = None
 
     def to_dict(self) -> dict[str, Any]:
@@ -57,9 +59,13 @@ def _worker(
     lob: bool,
     output: str,
     atomic: str | None,
+    market_json: str,
 ) -> dict[str, Any]:
     """Run exactly one engine. Exclude imports and IPC from the wall clock."""
-    import resource
+    try:
+        import resource
+    except ImportError:
+        resource = None
 
     if engine == "Pandas":
         from .baselines.pandas_ref import compute_stage1_pandas
@@ -68,41 +74,51 @@ def _worker(
     else:
         from . import _core
 
+    profile = MarketProfile.model_validate_json(market_json)
     native = {}
     start = perf_counter()
     if engine == "Pandas":
-        compute_stage1_pandas(paths, date, selected_factors=factors, enable_lob=lob).to_parquet(
-            output, index=False, compression="zstd"
-        )
+        compute_stage1_pandas(
+            paths, date, selected_factors=factors, enable_lob=lob, market=profile
+        ).to_parquet(output, index=False, compression="zstd")
     elif engine == "Polars":
-        compute_stage1_polars(paths, date, factors).write_parquet(output)
+        compute_stage1_polars(paths, date, factors, market=profile).write_parquet(output)
     else:
         native = _core.run_stage1_day(
             paths,
             date,
             output,
-            atomic_1m_output_path=atomic,
+            atomic_bars_output_path=atomic,
+            market_json=market_json,
             selected_factors=factors,
             num_threads=threads,
             enable_lob=lob,
         )
     elapsed = perf_counter() - start
-    peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+    if resource is not None:
+        peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+        peak_bytes = peak if sys.platform == "darwin" else peak * 1024
+    else:
+        mem = psutil.Process().memory_info()
+        peak_bytes = getattr(mem, "peak_wset", mem.rss)
     return {
         "elapsed_sec": elapsed,
-        "peak_bytes": peak if sys.platform == "darwin" else peak * 1024,
+        "peak_bytes": peak_bytes,
         "native": native,
     }
 
 
 def _measure(**workload: Any) -> tuple[float, float, dict[str, Any]]:
     """Sample the child every 2 ms and include short spikes captured by the kernel."""
+    env = {**os.environ, "PYTHONUTF8": "1"}
     with subprocess.Popen(
         [sys.executable, "-m", "tickforge.benchmark"],
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
+        encoding="utf-8",
+        env=env,
     ) as proc:
         done = Event()
         peak = 0
@@ -158,11 +174,12 @@ def run_benchmark_suite(
     stress_symbols: int | None = None,
     shards: int = 16,
     seed: int = 42,
+    market: MarketProfile | str | Path | None = None,
 ) -> BenchmarkReport:
     """Reuse raw shards up to num_symbols, or simulate an isolated day if absent.
 
     Preparation and stress generation are untimed. Extrapolate by raw event counts,
-    since symbol activity need not be uniform. Only the stress run writes minute bars.
+    since symbol activity need not be uniform. Only the stress run writes atomic bars.
     """
     from . import _core
     from .parity import _sample_shards, _symbol_counts
@@ -172,14 +189,24 @@ def run_benchmark_suite(
     if stress_symbols is not None and stress_symbols < 0:
         raise ValueError("stress_symbols cannot be negative")
     cpus = os.cpu_count() or 1
-    report = BenchmarkReport(date, cpus, psutil.virtual_memory().total / 2**30, [], [], [])
+    profile = MarketProfile.resolve(market)
+    market_json = profile.to_rust_json()
+    report = BenchmarkReport(
+        date, cpus, psutil.virtual_memory().total / 2**30, [], [], [], market=profile.name
+    )
     with TemporaryDirectory(prefix="tickforge-bench-") as tmp:
         work = Path(tmp)
 
         def simulate(size: int, directory: str, shard_count: int | None = None) -> _Dataset:
             n_shards = min(shard_count or shards, size)
             info = _core.generate_synthetic_day(
-                str(work / directory), date, size, events_per_symbol, n_shards, seed
+                str(work / directory),
+                date,
+                size,
+                events_per_symbol,
+                n_shards,
+                seed,
+                market_json=market_json,
             )
             return _Dataset(
                 list(map(str, info["shard_paths"])), info["num_symbols"], info["total_events"]
@@ -214,13 +241,14 @@ def run_benchmark_suite(
             lob = len(factors) == len(ALL_BUILTIN_FACTORS)
             elapsed, rss, native = _measure(
                 engine=engine,
+                market_json=market_json,
                 paths=data.paths,
                 date=date,
                 factors=factors,
                 threads=threads,
                 lob=lob,
                 output=str(work / f"{mode}-{engine}.parquet"),
-                atomic=str(work / "atomic.parquet") if atomic else None,
+                atomic=str(work / "atomic_bars.parquet") if atomic else None,
             )
             if native and (
                 native["total_events"] != data.events

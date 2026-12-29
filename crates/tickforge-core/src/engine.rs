@@ -1,9 +1,9 @@
 use crate::{
     factors::FactorConfig,
     io,
+    market::{MarketProfile, SessionClock},
     orderbook::{LimitOrderBook, LobSnapshot},
     schema::FactorMask,
-    session::is_continuous,
     Error, Result,
 };
 use rayon::prelude::*;
@@ -50,10 +50,11 @@ pub struct Stage1Config {
     pub shard_paths: Vec<PathBuf>,
     pub date: String,
     pub daily_output_path: PathBuf,
-    pub atomic_1m_output_path: Option<PathBuf>,
+    pub atomic_bars_output_path: Option<PathBuf>,
     pub selected_factors: Option<Vec<String>>,
-    pub big_order_threshold_rmb: f64,
-    pub small_order_threshold_rmb: f64,
+    pub market: MarketProfile,
+    pub big_order_threshold: Option<f64>,
+    pub small_order_threshold: Option<f64>,
     pub num_threads: Option<usize>,
     pub enable_lob: Option<bool>,
 }
@@ -68,45 +69,52 @@ impl Stage1Config {
             shard_paths,
             date: date.into(),
             daily_output_path: daily_output_path.into(),
-            atomic_1m_output_path: None,
+            atomic_bars_output_path: None,
             selected_factors: None,
-            big_order_threshold_rmb: 200_000.0,
-            small_order_threshold_rmb: 40_000.0,
+            market: MarketProfile::cn_a_share(),
+            big_order_threshold: None,
+            small_order_threshold: None,
             num_threads: None,
             enable_lob: None,
         }
     }
-    fn resolve(&self) -> Result<FactorConfig> {
+    fn resolve<'a>(&'a self, clock: &'a SessionClock) -> Result<FactorConfig<'a>> {
         if self.shard_paths.is_empty() {
             return Err(Error::Invalid("No input shards provided".into()));
         }
         let daily = resolved_path(&self.daily_output_path)?;
-        let minute = self
-            .atomic_1m_output_path
+        let atomic_path = self
+            .atomic_bars_output_path
             .as_deref()
             .map(resolved_path)
             .transpose()?;
-        if minute.as_ref() == Some(&daily) {
+        if atomic_path.as_ref() == Some(&daily) {
             return Err(Error::Invalid(
                 "Input and output paths must be distinct".into(),
             ));
         }
         for shard in &self.shard_paths {
             let shard = resolved_path(shard)?;
-            if shard == daily || minute.as_ref() == Some(&shard) {
+            if shard == daily || atomic_path.as_ref() == Some(&shard) {
                 return Err(Error::Invalid(
                     "Input and output paths must be distinct".into(),
                 ));
             }
         }
-        for v in [self.big_order_threshold_rmb, self.small_order_threshold_rmb] {
+        let big_order_threshold = self
+            .big_order_threshold
+            .unwrap_or(self.market.big_order_threshold);
+        let small_order_threshold = self
+            .small_order_threshold
+            .unwrap_or(self.market.small_order_threshold);
+        for v in [big_order_threshold, small_order_threshold] {
             if !v.is_finite() || v < 0.0 {
                 return Err(Error::Invalid(
                     "Thresholds must be finite and non-negative".into(),
                 ));
             }
         }
-        let atomic = self.atomic_1m_output_path.is_some();
+        let atomic = self.atomic_bars_output_path.is_some();
         let mask = match &self.selected_factors {
             Some(names) => FactorMask::from_names(names)?,
             None if self.enable_lob == Some(false) => FactorMask::NON_LOB,
@@ -124,14 +132,17 @@ impl Stage1Config {
             mask,
             enable_lob,
             atomic,
-            big_order_threshold_rmb: self.big_order_threshold_rmb,
-            small_order_threshold_rmb: self.small_order_threshold_rmb,
+            market: &self.market,
+            clock,
+            big_order_threshold,
+            small_order_threshold,
         })
     }
 }
 
 #[derive(Debug, serde::Serialize)]
 pub struct Stage1Telemetry {
+    pub market_name: String,
     pub date: String,
     pub num_symbols: usize,
     pub total_events: u64,
@@ -145,7 +156,7 @@ pub struct Stage1Telemetry {
     pub write_sec: f64,
     pub events_per_sec: f64,
     pub daily_output_path: PathBuf,
-    pub atomic_1m_output_path: Option<PathBuf>,
+    pub atomic_bars_output_path: Option<PathBuf>,
 }
 
 pub fn cpu_count() -> usize {
@@ -162,12 +173,13 @@ pub(crate) fn thread_pool(threads: Option<usize>) -> Result<rayon::ThreadPool> {
 
 pub fn run_stage1_day(config: &Stage1Config) -> Result<Stage1Telemetry> {
     let started = Instant::now();
-    let factors = config.resolve()?;
+    let clock = SessionClock::new(&config.market)?;
+    let factors = config.resolve(&clock)?;
     let pool = thread_pool(config.num_threads)?;
     let staging = config
-        .atomic_1m_output_path
+        .atomic_bars_output_path
         .as_deref()
-        .map(|path| io::StagingDir::create(path.parent().unwrap_or(Path::new(".")), "atomic-1m"))
+        .map(|path| io::StagingDir::create(path.parent().unwrap_or(Path::new(".")), "atomic-bars"))
         .transpose()?;
     let processing = Instant::now();
     let shards = pool.install(|| {
@@ -207,18 +219,20 @@ pub fn run_stage1_day(config: &Stage1Config) -> Result<Stage1Telemetry> {
     let compute_sec = started.elapsed().as_secs_f64() - io_sec;
     let writing = Instant::now();
     io::write_daily(&config.daily_output_path, &config.date, &rows, factors)?;
-    if let (Some(path), Some(dir)) = (&config.atomic_1m_output_path, staging) {
+    if let (Some(path), Some(dir)) = (&config.atomic_bars_output_path, staging) {
         io::merge_atomic(
             &dir.0,
             config.shard_paths.len(),
             pool.current_num_threads(),
             path,
+            &config.market,
         )?;
     }
     let write_sec = writing.elapsed().as_secs_f64();
     let elapsed_sec = started.elapsed().as_secs_f64();
     let selected_factors = factors.mask.names();
     Ok(Stage1Telemetry {
+        market_name: config.market.name.clone(),
         date: config.date.clone(),
         num_symbols: rows.len(),
         total_events,
@@ -232,7 +246,7 @@ pub fn run_stage1_day(config: &Stage1Config) -> Result<Stage1Telemetry> {
         write_sec,
         events_per_sec: total_events as f64 / elapsed_sec,
         daily_output_path: config.daily_output_path.clone(),
-        atomic_1m_output_path: config.atomic_1m_output_path.clone(),
+        atomic_bars_output_path: config.atomic_bars_output_path.clone(),
     })
 }
 
@@ -241,17 +255,21 @@ pub struct ReplaySnapshot {
     pub biz_seq: u64,
     pub timestamp_ms: i64,
     pub book: LobSnapshot,
+    pub mid: f64,
+    pub spread_bps: f64,
 }
 
 pub fn replay_symbol_lob(
     path: &Path,
     symbol_id: u32,
     max_snapshots: usize,
+    market: &MarketProfile,
 ) -> Result<Vec<ReplaySnapshot>> {
+    let clock = SessionClock::new(market)?;
     if max_snapshots == 0 {
         return Ok(Vec::new());
     }
-    let total = visit_snapshots(path, symbol_id, |_, _| {})?;
+    let total = visit_snapshots(path, symbol_id, market, &clock, |_, _| {})?;
     let count = total.min(max_snapshots);
     if count == 0 {
         return Ok(Vec::new());
@@ -260,7 +278,7 @@ pub fn replay_symbol_lob(
     let mut targets =
         (0..count).map(|i| (i as u128 * (total - 1) as u128 / (count - 1).max(1) as u128) as usize);
     let mut next = targets.next();
-    visit_snapshots(path, symbol_id, |index, snap| {
+    visit_snapshots(path, symbol_id, market, &clock, |index, snap| {
         if Some(index) == next {
             snapshots.push(snap);
             next = targets.next();
@@ -272,22 +290,26 @@ pub fn replay_symbol_lob(
 fn visit_snapshots(
     path: &Path,
     symbol_id: u32,
+    market: &MarketProfile,
+    clock: &SessionClock,
     mut visit: impl FnMut(usize, ReplaySnapshot),
 ) -> Result<usize> {
-    let mut book = LimitOrderBook::new();
+    let mut book = LimitOrderBook::for_market(market);
     let mut count = 0;
-    io::visit_events(path, |e| {
+    io::visit_events(path, market.day_ms, |e| {
         if e.symbol_id != symbol_id {
             return Ok(e.symbol_id < symbol_id);
         }
         let result = book.apply(e)?;
-        if is_continuous(e.timestamp_ms) {
+        if clock.is_active(e.timestamp_ms) {
             if let Some(book) = result.snapshot {
                 visit(
                     count,
                     ReplaySnapshot {
                         biz_seq: e.biz_seq,
                         timestamp_ms: e.timestamp_ms,
+                        mid: book.mid(market.price_scale),
+                        spread_bps: book.spread_bps(market.price_scale),
                         book,
                     },
                 );

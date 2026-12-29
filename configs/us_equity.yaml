@@ -1,0 +1,23 @@
+# tickforge sim --market us_equity --output data/us_equity
+# tickforge run --config configs/us_equity.yaml
+market: us_equity
+data:
+  data_dir: data/us_equity
+  dates: []
+
+stage1:
+  selected_factors: null
+  big_order_threshold: null
+  small_order_threshold: null
+  cache_atomic_bars: true
+
+stage2:
+  enabled: true
+  # Use all built-in factors and the profile's default exposures.
+  transforms: [winsorize_mad, cs_rank, cs_zscore, neutralize_exposures]
+  neutralize:
+    continuous_cols: []
+
+diagnostics:
+  enabled: true
+  report_path: reports/us_equity.html

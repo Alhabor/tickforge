@@ -1,5 +1,9 @@
 """Independent Stage-1 implementations. Keep the oracle independent of the native registry."""
 
+from math import isfinite
+
+from ..market import MarketProfile
+
 CORE_COLUMNS = [
     "date",
     "symbol_id",
@@ -45,3 +49,13 @@ LOB_FACTORS = [
     "book_depth_slope",
 ]
 ALL_BUILTIN_FACTORS = TRADE_FACTORS + ORDER_FACTORS + LOB_FACTORS
+
+
+def _thresholds(
+    market: MarketProfile, big: float | None, small: float | None
+) -> tuple[float, float]:
+    big = market.big_order_threshold if big is None else big
+    small = market.small_order_threshold if small is None else small
+    if not all(isfinite(x) and x >= 0 for x in (big, small)):
+        raise ValueError("Order thresholds must be finite and nonnegative")
+    return big, small

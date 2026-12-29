@@ -13,6 +13,7 @@ import pyarrow.parquet as pq
 
 from .baselines import CORE_COLUMNS, LOB_FACTORS, ORDER_FACTORS, TRADE_FACTORS
 from .baselines.pandas_ref import compute_stage1_pandas
+from .market import MarketProfile
 
 _INTEGER_COLUMNS = {"n_events", "n_trades", "n_orders", "n_cancels", "total_volume"}
 
@@ -40,6 +41,7 @@ class ParityReport:
     rust_elapsed_sec: float
     pandas_elapsed_sec: float
     results: list[FactorParityResult]
+    market: str
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -115,14 +117,16 @@ def run_parity_check(
     num_symbols: int = 10,
     atol: float = 1e-7,
     rtol: float = 1e-6,
-    big_order_threshold_rmb: float = 200_000.0,
-    small_order_threshold_rmb: float = 40_000.0,
+    big_order_threshold: float | None = None,
+    small_order_threshold: float | None = None,
+    market: MarketProfile | str | Path | None = None,
 ) -> ParityReport:
     """Audit 11 daily measures and 22 factors. Error maxima use paired numeric values."""
     from . import _core
 
     if num_symbols < 1 or not all(isfinite(x) and x >= 0 for x in (atol, rtol)):
         raise ValueError("Expected positive symbol count and finite, nonnegative tolerances")
+    profile = MarketProfile.resolve(market)
     paths = sorted(map(str, (Path(data_dir) / "raw" / f"date={date}").glob("shard=*.parquet")))
     counts = _symbol_counts(paths)
     selected = counts.head(num_symbols)
@@ -135,8 +139,9 @@ def run_parity_check(
             sample,
             date,
             str(output),
-            big_order_threshold_rmb=big_order_threshold_rmb,
-            small_order_threshold_rmb=small_order_threshold_rmb,
+            market_json=profile.to_rust_json(),
+            big_order_threshold=big_order_threshold,
+            small_order_threshold=small_order_threshold,
             enable_lob=True,
         )
         rust_sec = perf_counter() - start
@@ -146,8 +151,9 @@ def run_parity_check(
             sample,
             date,
             symbol_ids=ids,
-            big_order_threshold_rmb=big_order_threshold_rmb,
-            small_order_threshold_rmb=small_order_threshold_rmb,
+            market=profile,
+            big_order_threshold=big_order_threshold,
+            small_order_threshold=small_order_threshold,
             enable_lob=True,
         )
         pandas_sec = perf_counter() - start
@@ -164,5 +170,13 @@ def run_parity_check(
         for name in names
     ]
     return ParityReport(
-        date, len(ids), atol, rtol, all(r.passed for r in results), rust_sec, pandas_sec, results
+        date=date,
+        num_symbols=len(ids),
+        atol=atol,
+        rtol=rtol,
+        all_passed=all(r.passed for r in results),
+        rust_elapsed_sec=rust_sec,
+        pandas_elapsed_sec=pandas_sec,
+        results=results,
+        market=profile.name,
     )

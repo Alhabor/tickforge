@@ -1,6 +1,10 @@
-use crate::{schema::*, Error, Result};
+use crate::{
+    market::{MarketProfile, MAX_LOB_DEPTH},
+    schema::*,
+    Error, Result,
+};
 use rustc_hash::FxHashMap;
-use std::collections::{btree_map, BTreeMap};
+use std::collections::{hash_map::Entry, BTreeMap};
 
 #[derive(Clone, Copy, Debug)]
 pub struct OrderEntry {
@@ -13,22 +17,22 @@ pub struct OrderEntry {
 
 #[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
 pub struct LobSnapshot {
-    pub bids: [(i32, i64); 5],
-    pub asks: [(i32, i64); 5],
+    pub bids: [(i32, i64); MAX_LOB_DEPTH],
+    pub asks: [(i32, i64); MAX_LOB_DEPTH],
 }
 
 impl LobSnapshot {
-    pub fn mid(&self) -> f64 {
-        0.5 * (self.bids[0].0 as f64 + self.asks[0].0 as f64) * TICK_RMB
+    pub fn mid(&self, price_scale: f64) -> f64 {
+        0.5 * (self.bids[0].0 as f64 + self.asks[0].0 as f64) * price_scale
     }
     pub fn qi_l1(&self) -> f64 {
         let (b, a) = (self.bids[0].1 as f64, self.asks[0].1 as f64);
         (b - a) / (b + a)
     }
-    pub fn spread_bps(&self) -> f64 {
+    pub fn spread_bps(&self, price_scale: f64) -> f64 {
         let (b, a) = (
-            self.bids[0].0 as f64 * TICK_RMB,
-            self.asks[0].0 as f64 * TICK_RMB,
+            self.bids[0].0 as f64 * price_scale,
+            self.asks[0].0 as f64 * price_scale,
         );
         (a - b) / (0.5 * (a + b)) * 1e4
     }
@@ -50,6 +54,10 @@ pub struct EventResult {
 pub struct OrderTable(FxHashMap<u64, OrderEntry>);
 
 impl OrderTable {
+    pub(crate) fn clear(&mut self) {
+        self.0.clear();
+    }
+
     pub fn get(&self, id: u64) -> Option<&OrderEntry> {
         self.0.get(&id)
     }
@@ -82,23 +90,20 @@ impl OrderTable {
     ) -> Result<Option<Cancellation>> {
         match e.event_type {
             EVENT_ADD => {
-                if self.0.contains_key(&e.order_id) {
+                let Entry::Vacant(slot) = self.0.entry(e.order_id) else {
                     return Err(Error::Invalid(format!(
                         "Duplicate active order_id {} for symbol {}",
                         e.order_id, e.symbol_id
                     )));
-                }
+                };
                 let resting = e.order_type == ORDER_LIMIT;
-                self.0.insert(
-                    e.order_id,
-                    OrderEntry {
-                        resting,
-                        side: e.side,
-                        price_ticks: e.price_ticks,
-                        remaining_vol: e.volume,
-                        add_ts_ms: e.timestamp_ms,
-                    },
-                );
+                slot.insert(OrderEntry {
+                    resting,
+                    side: e.side,
+                    price_ticks: e.price_ticks,
+                    remaining_vol: e.volume,
+                    add_ts_ms: e.timestamp_ms,
+                });
                 if resting {
                     update(e.side, e.price_ticks, e.volume);
                 }
@@ -129,17 +134,100 @@ impl OrderTable {
     }
 }
 
+/// Keep the best prices in rank order. Most mutations hit these few levels
+/// and require no tree lookup. An evicted level stays live in the tail and
+/// is promoted when a better price empties.
 #[derive(Default)]
+struct BookSide<const BID: bool> {
+    top: [(i32, i64); MAX_LOB_DEPTH],
+    tail: BTreeMap<i32, i64>,
+}
+
+impl<const BID: bool> BookSide<BID> {
+    fn clear(&mut self) {
+        self.top.fill((0, 0));
+        self.tail.clear();
+    }
+
+    #[inline]
+    fn update(&mut self, depth: usize, price: i32, delta: i64) {
+        let top = &mut self.top[..depth];
+        for i in 0..depth {
+            let (current, volume) = top[i];
+            if current == price {
+                let remaining = volume + delta;
+                if remaining > 0 {
+                    top[i].1 = remaining;
+                } else {
+                    top.copy_within(i + 1.., i);
+                    top[depth - 1] = if BID {
+                        self.tail.pop_last()
+                    } else {
+                        self.tail.pop_first()
+                    }
+                    .unwrap_or_default();
+                }
+                return;
+            }
+            if current == 0
+                || (if BID {
+                    price > current
+                } else {
+                    price < current
+                })
+            {
+                debug_assert!(delta > 0);
+                let (last, vol) = top[depth - 1];
+                if last != 0 {
+                    self.tail.insert(last, vol);
+                }
+                top.copy_within(i..depth - 1, i + 1);
+                top[i] = (price, delta);
+                return;
+            }
+        }
+        let total = self.tail.entry(price).or_default();
+        *total += delta;
+        if *total == 0 {
+            self.tail.remove(&price);
+        }
+    }
+}
+
 pub struct LimitOrderBook {
+    price_scale: f64,
+    depth: usize,
     orders: OrderTable,
-    bids: BTreeMap<i32, i64>,
-    asks: BTreeMap<i32, i64>,
+    bids: BookSide<true>,
+    asks: BookSide<false>,
     pub last_valid_snap: Option<LobSnapshot>,
+}
+
+impl Default for LimitOrderBook {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl LimitOrderBook {
     pub fn new() -> Self {
-        Self::default()
+        Self::for_market(&crate::session::DEFAULT_MARKET)
+    }
+    pub fn for_market(market: &MarketProfile) -> Self {
+        Self {
+            price_scale: market.price_scale,
+            depth: market.lob_depth,
+            orders: OrderTable::default(),
+            bids: BookSide::default(),
+            asks: BookSide::default(),
+            last_valid_snap: None,
+        }
+    }
+    pub(crate) fn clear(&mut self) {
+        self.orders.clear();
+        self.bids.clear();
+        self.asks.clear();
+        self.last_valid_snap = None;
     }
     pub fn order(&self, id: u64) -> Option<&OrderEntry> {
         self.orders.get(id)
@@ -147,29 +235,16 @@ impl LimitOrderBook {
 
     pub fn apply(&mut self, e: &TickEvent) -> Result<EventResult> {
         let pre_trade_mid = if e.event_type == EVENT_TRADE {
-            self.last_valid_snap.as_ref().map(LobSnapshot::mid)
+            self.last_valid_snap
+                .as_ref()
+                .map(|s| s.mid(self.price_scale))
         } else {
             None
         };
-        let cancellation = self.orders.mutate(e, |side, price, delta| {
-            let levels = match side {
-                SIDE_BID => &mut self.bids,
-                SIDE_ASK => &mut self.asks,
-                _ => return,
-            };
-            match levels.entry(price) {
-                btree_map::Entry::Vacant(slot) => {
-                    if delta > 0 {
-                        slot.insert(delta);
-                    }
-                }
-                btree_map::Entry::Occupied(mut slot) => {
-                    *slot.get_mut() += delta;
-                    if *slot.get() <= 0 {
-                        slot.remove();
-                    }
-                }
-            }
+        let cancellation = self.orders.mutate(e, |side, price, delta| match side {
+            SIDE_BID => self.bids.update(self.depth, price, delta),
+            SIDE_ASK => self.asks.update(self.depth, price, delta),
+            _ => {}
         })?;
         let snapshot = self.extract_valid_snapshot();
         if snapshot.is_some() {
@@ -183,67 +258,59 @@ impl LimitOrderBook {
     }
 
     pub fn extract_valid_snapshot(&self) -> Option<LobSnapshot> {
-        if self.bids.last_key_value()?.0 >= self.asks.first_key_value()?.0 {
+        let bid = self.bids.top[0].0;
+        if bid == 0 || bid >= self.asks.top[0].0 {
             return None;
         }
-        let mut snap = LobSnapshot::default();
-        for (slot, (&p, &v)) in snap.bids.iter_mut().zip(self.bids.iter().rev()) {
-            *slot = (p, v);
-        }
-        for (slot, (&p, &v)) in snap.asks.iter_mut().zip(&self.asks) {
-            *slot = (p, v);
-        }
-        Some(snap)
+        Some(LobSnapshot {
+            bids: self.bids.top,
+            asks: self.asks.top,
+        })
     }
 }
 
 /// Cont–Kukanov–Stoikov flow at each rank, including appearing/disappearing levels.
-pub fn ofi_levels(prev: &LobSnapshot, curr: &LobSnapshot) -> [f64; 5] {
-    std::array::from_fn(|k| {
-        let (bp, bv) = prev.bids[k];
-        let (bq, bw) = curr.bids[k];
-        let e_b = if bp > 0 && bq > 0 {
-            if bq > bp {
-                bw
-            } else if bq == bp {
-                bw - bv
-            } else {
-                -bv
-            }
-        } else if bq > 0 {
-            bw
-        } else if bp > 0 {
-            -bv
-        } else {
-            0
-        };
-        let (ap, av) = prev.asks[k];
-        let (aq, aw) = curr.asks[k];
-        let e_a = if ap > 0 && aq > 0 {
-            if aq < ap {
-                aw
-            } else if aq == ap {
-                aw - av
-            } else {
-                -av
-            }
-        } else if aq > 0 {
-            aw
-        } else if ap > 0 {
-            -av
-        } else {
-            0
-        };
-        (e_b - e_a) as f64
-    })
+pub fn ofi_levels(prev: &LobSnapshot, curr: &LobSnapshot) -> [f64; MAX_LOB_DEPTH] {
+    std::array::from_fn(|k| ofi_level(prev, curr, k))
 }
 
-pub fn ofi_step(prev: &LobSnapshot, curr: &LobSnapshot) -> (f64, f64) {
-    let flows = ofi_levels(prev, curr);
-    let weighted = flows
+#[inline]
+fn ofi_level(prev: &LobSnapshot, curr: &LobSnapshot, k: usize) -> f64 {
+    let (bp, bv) = prev.bids[k];
+    let (bq, bw) = curr.bids[k];
+    // Missing levels are (0, 0). A new bid always improves on zero,
+    // whereas a missing ask sorts behind every positive ask.
+    let e_b = if bq == bp {
+        bw - bv
+    } else if bq > bp {
+        bw
+    } else {
+        -bv
+    };
+    let (ap, av) = prev.asks[k];
+    let (aq, aw) = curr.asks[k];
+    let e_a = if aq == ap {
+        aw - av
+    } else if ap == 0 || (aq > 0 && aq < ap) {
+        aw
+    } else {
+        -av
+    };
+    e_b as f64 - e_a as f64
+}
+
+#[inline]
+pub fn ofi_step(prev: &LobSnapshot, curr: &LobSnapshot, market: &MarketProfile) -> (f64, f64) {
+    let l1 = ofi_level(prev, curr, 0);
+    let mut weighted = l1 * market.ofi_weights[0];
+    for (k, &weight) in market
+        .ofi_weights
         .iter()
-        .zip([1.0, 0.8, 0.6, 0.4, 0.2])
-        .map(|(flow, w)| flow * w)
-        .sum();
-    (flows[0], weighted)
+        .take(market.lob_depth)
+        .enumerate()
+        .skip(1)
+    {
+        weighted += ofi_level(prev, curr, k) * weight;
+    }
+    (l1, weighted)
 }

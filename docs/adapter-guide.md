@@ -1,45 +1,96 @@
-# 30 分钟把 TickForge 对接到公司真实 A 股 L2 数据
+# 30 分钟将 TickForge 接入任意市场真实 L2 数据 (v0.2.0)
 
-本文档面向刚接触 TickForge 的量化工程师与实习生，提供四套可直接落地的实战接入方案，涵盖 **厂商自定义 Parquet → 分离式委托/成交表与 CSV → DolphinDB / ClickHouse / 单股目录树自定义 `DataAdapter` → 自定义 Stage-2 / Stage-1 因子扩展**。
+本文档提供四套可直接落地的实战接入方案，涵盖 **内置 `SchemaMapping.preset(...)` 快速映射（A 股沪/深、美股 ITCH CSV、Crypto L2）→ 自定义 YAML 转换 → 分离式委托/成交表 → 数据库 / 目录树自定义 `DataAdapter`**。
 
-> **核心原则**：无论上游数据来自 Wind / 恒生 / 通联 / 券商落盘 / DolphinDB / ClickHouse，只要在入口处对齐到 `CONTRACT.md` 定义的 `l2_events` 规范 Schema 并满足 `(symbol_id ASC, biz_seq ASC)` 分片不变量，下游 Rust One-Pass 引擎、LOB 回放、Parity 校验与报告层即可 **零改动复用**。
+> **核心原则**：无论上游数据是上交所/深交所逐笔、Nasdaq ITCH 导出的 CSV/Parquet、Binance/OKX Crypto 增量 L2、还是中金所/商品期货逐笔，只要在入口处对齐到 `tickforge.l2_events.v1` 协议并配合对应的 `MarketProfile`，下游 Rust One-Pass 引擎、LOB 回放、Parity 门禁与报告层即可 **零改动复用**。
 
 ---
 
-## 接入前先检查：规范目标 Schema (`l2_events`)
+## 接入前先检查：规范目标 Schema (`tickforge.l2_events.v1`)
 
 转换后的文件必须写入 `<data_dir>/raw/date=YYYY-MM-DD/shard=XXXX.parquet`，每个 `symbol_id` **仅出现在一个** shard 内（`symbol_id % num_shards`），且 shard 内严格按 `(symbol_id ASC, biz_seq ASC)` 排序：
 
 | 列名 | Arrow 类型 | 关键语义与校验约束 |
 |---|---|---|
-| `symbol_id` | `UInt32` | 数字证券代码（字符串会自动剥离 `.SZ` / `.SH` / `.BJ` 后缀） |
-| `biz_seq` | `UInt64` | 单股票当日严格递增序号，从 `1` 开始（不允许重复） |
-| `timestamp_ms` | `Int64` | 当日午夜起算毫秒，区间 `[0, 86_399_999]`（`09:30:00.000` = `34_200_000`） |
+| `symbol_id` | `UInt32` | 数字标的 ID（字符串会自动剥离市场后缀） |
+| `biz_seq` | `UInt64` | 单标的当日严格递增序号（不允许重复） |
+| `timestamp_ms` | `Int64` | 市场本地时区当日午夜起算毫秒，区间 `[0, market.day_ms)`（默认 `86_400_000`） |
 | `event_type` | `UInt8` | `1 = ADD_ORDER`, `2 = CANCEL_ORDER`, `3 = TRADE` |
 | `side` | `UInt8` | `1 = BID / ACTIVE_BUY`, `2 = ASK / ACTIVE_SELL`, `0 = AUCTION / UNKNOWN`（`ADD_ORDER` 禁止为 `0`） |
 | `order_type` | `UInt8` | `1 = LIMIT`, `2 = MARKET`, `0 = N/A` |
-| `price_ticks` | `Int32` | 定点价格，单位 `0.0001 RMB`（`round(price_rmb * 10000)`） |
-| `volume` | `Int64` | 成交或委托股数（严格 `> 0`） |
-| `order_id` | `UInt64` | `ADD`/`CANCEL` 委托唯一 ID（非零）；`TRADE` 自动归零 |
+| `price_ticks` | `Int32` | 定点价格整数：`round(price / market.price_scale)` |
+| `volume` | `Int64` | 定点数量整数（严格 `> 0`）：`round(qty / market.qty_scale)` |
+| `order_id` | `UInt64` | `ADD` / `CANCEL` 委托唯一 ID（非零）；`TRADE` 自动归零 |
 | `bid_order_id` | `UInt64` | `TRADE` 买方委托 ID；非成交自动归零 |
 | `ask_order_id` | `UInt64` | `TRADE` 卖方委托 ID；非成交自动归零 |
 
 > **常见踩坑提醒**：
 > - `convert_to_canonical_parquet` 会严格校验 **非空且无 null**，以及 `event_type` / `side` / `order_type` / `order_id` / `timestamp_ms` / `volume` 合法性。
-> - 若价格单位已是 `0.0001 RMB` ticks，保持 `price_multiplier: 1`；若价格单位为元（`Float64`），设置 `price_multiplier: 10000`。
-> - 时间戳为 `HHMMSSmmm`（如 `93005120`）时，设置 `timestamp_format: hhmmss_mmm`（注意下划线）。支持的值共 4 种：`ms_since_midnight`、`hhmmss_mmm`、`epoch_ms`、`iso_datetime`（均按 `Asia/Shanghai` 转换）。
-> - **不要**提前过滤掉 `09:15–09:30` 开盘集合竞价事件！它们必须保留在 raw 分片中用于正确建簿，引擎会在因子统计阶段自动按 `is_continuous()` 过滤。
+> - **价格与数量缩放**：当配合 `--market` 使用时，转换器默认读取 `MarketProfile` 的 `timezone`、`price_scale` 与 `qty_scale`（如 `crypto_24x7` 自动将浮点数量按 `qty_scale = 1e-4` 放大为整数 `volume`）。若原始文件本身已是定点数 ticks/整数股，请在映射中显式将乘数设为 `1`。
+> - **时间格式**：支持 `ms_since_midnight`、`hhmmss_mmm`、`epoch_ms`、`iso_datetime`（均按目标市场的 `market.timezone` 转换并校验自然日与 `--date` 一致）。
+> - **不要**提前过滤盘前集合竞价或盘前时段事件（如 A 股 `09:15–09:30`、美股 `09:00–09:30`）！它们必须保留在 raw 分片中用于正确建簿，引擎会在统计阶段按 `SessionClock.is_active()` 自动过滤。
 
 ---
 
-## 场景 1：厂商 Parquet 列名不同、价格为元、时间为 `HHMMSSmmm`
+## 场景 1：使用内置 `SchemaMapping.preset(...)` 一键转换多市场数据
 
-使用 `tickforge convert` 配合 `SchemaMapping` YAML（定义于 `python/tickforge/adapters/base.py`，启用了 `extra="forbid"`，请严格使用下列字段名）。
+v0.2.0 内置 5 个开箱即用的 `SchemaMapping` 预设：
 
-### Step 1：编写 `mapping.yaml`
+| Preset Name | 典型上游源 | 搭配 `--market` 建议 |
+|---|---|---|
+| `canonical` | 已对齐 11 列的规范 Parquet | 任意市场 |
+| `cn_sse_merged` | 上交所合并逐笔事件流（`orders`+`trades` 单表） | `cn_a_share` |
+| `cn_szse_split` | 深交所分离式 `orders` + `trades` 表（含 `exec_type='4'` 撤单） | `cn_a_share` |
+| `us_itch_csv` | Nasdaq ITCH 风格 CSV（美股逐笔挂撤成交） | `us_equity` |
+| `crypto_l2` | Crypto 交易所 L2 逐笔事件（UTC + 碎片数量） | `crypto_24x7` |
+
+```bash
+# 上交所合并逐笔
+.venv/bin/tickforge convert \
+  --market cn_a_share \
+  --preset cn_sse_merged \
+  --events /mnt/l2/20250303/sse_events.parquet \
+  --date 2025-03-03 --output data/cn --shards 16
+
+# 深交所分离式 orders + trades
+.venv/bin/tickforge convert \
+  --market cn_a_share \
+  --preset cn_szse_split \
+  --orders /mnt/l2/20250303/sz_orders.parquet \
+  --trades /mnt/l2/20250303/sz_trades.parquet \
+  --date 2025-03-03 --output data/sz --shards 16
+
+# 美股 ITCH CSV
+.venv/bin/tickforge convert \
+  --market us_equity \
+  --preset us_itch_csv \
+  --events /mnt/itch/20250303/nasdaq_itch.csv.gz \
+  --date 2025-03-03 --output data/us --shards 16
+
+# Crypto 24/7 L2
+.venv/bin/tickforge convert \
+  --market crypto_24x7 \
+  --preset crypto_l2 \
+  --events /mnt/crypto/20250303/binance_l2.parquet \
+  --date 2025-03-03 --output data/crypto --shards 8
+```
+
+也可在 Python 中加载并微调预设：
+
+```python
+from tickforge.adapters.base import SchemaMapping
+
+mapping = SchemaMapping.preset("crypto_l2")
+```
+
+---
+
+## 场景 2：厂商自定义 Parquet（以 A 股 / 期货通用 YAML 为例）
+
+若上游列名与内置预设不同，编写一份 `mapping.yaml` 配合 `--mapping` 传入即可：
 
 ```yaml
-# 厂商统一逐笔表 -> TickForge l2_events 规范 Schema
+# 厂商统一逐笔表 -> tickforge.l2_events.v1
 # columns 也支持别名 column_map / rename
 columns:
   security_id: symbol_id
@@ -48,13 +99,13 @@ columns:
   msg_type: event_type
   bs_flag: side
   ord_type: order_type
-  price_rmb: price_ticks
+  price: price_ticks
   qty: volume
   appl_seq_num: order_id
   bid_appl_seq_num: bid_order_id
   offer_appl_seq_num: ask_order_id
 
-price_multiplier: 10000          # 元 -> 0.0001 RMB 定点 ticks（已是 ticks 则填 1）
+price_multiplier: 10000          # 若原始价格为浮点计价货币且 price_scale=1e-4（已是 ticks 则填 1）
 timestamp_format: hhmmss_mmm     # ms_since_midnight | hhmmss_mmm | epoch_ms | iso_datetime
 
 event_type_map:
@@ -68,34 +119,28 @@ side_map:
   U: 0                           # AUCTION / UNKNOWN
 ```
 
-### Step 2：运行 `tickforge convert`
-
 ```bash
+# 转换并写入分片（原子替换目标日期目录，自动清理遗留旧 shard）
 .venv/bin/tickforge convert \
+  --market cn_a_share \
   --events /mnt/l2/20250303/vendor_events.parquet \
   --date 2025-03-03 \
   --output data/real \
   --shards 16 \
   --mapping mapping.yaml
-```
 
-`convert_to_canonical_parquet`（`python/tickforge/adapters/parquet.py`）会在临时目录生成全部分片后再原子替换目标日期目录，并自动清理重分片遗留的旧 `shard=*.parquet`，杜绝 Rust 引擎读到同一只股票的两份拷贝。
-
-### Step 3：抽样验证盘口与数值一致性
-
-```bash
-# 检视单只标的回放出的 Top-5 快照（确认价差 > 0、数量级合理）
-.venv/bin/tickforge inspect --data-dir data/real --date 2025-03-03 --symbol-id 1 --snapshots 20
+# 抽样检视 Top-5 快照（自动使用市场时区与 price_scale 格式化）
+.venv/bin/tickforge inspect --market cn_a_share --data-dir data/real --date 2025-03-03 --symbol-id 1 --snapshots 20
 
 # 运行 Rust vs Pandas 数值一致性门禁
-.venv/bin/tickforge parity --data-dir data/real --date 2025-03-03 --symbols 20
+.venv/bin/tickforge parity --market cn_a_share --data-dir data/real --date 2025-03-03 --symbols 20
 ```
+
+> **期货接入示例**：对中金所股指期货（`--market cn_futures`），只需确保原始 `volume` 为手数（`qty_scale = 1.0`）并将合约乘数写入 `MarketProfile`（如 `contract_multiplier = 300.0`），引擎会自动放大名义成交额并保持 `vwap` 精确等于报价点数。
 
 ---
 
-## 场景 2：分离式 `orders.parquet` + `trades.parquet`（深交所风格）与 CSV
-
-### 2A. 委托表 + 成交表 (`--orders` + `--trades`)
+## 场景 3：分离式 `orders` + `trades` 表（深交所风格）与 CSV
 
 在 `SchemaMapping` 中，可通过 `orders_columns` 与 `trades_columns` 覆盖 `columns` 中的同名映射：
 
@@ -118,53 +163,41 @@ event_type_map: {A: 1, C: 2}
 side_map: {B: 1, S: 2, U: 0}
 ```
 
-```bash
-.venv/bin/tickforge convert \
-  --orders /mnt/l2/20250303/sz_orders.parquet \
-  --trades /mnt/l2/20250303/sz_trades.parquet \
-  --date 2025-03-03 \
-  --output data/real \
-  --shards 16 \
-  --mapping mapping_szse.yaml
-```
-
 > [!WARNING]
-> **深交所撤单与序列号两项关键注意事项**：
-> 1. **`biz_seq` 必须两边同时提供或同时省略**：两表若带同一通道递增序号（如 `ApplSeqNum`），按该序号统一回放；若都不带且发生跨表同毫秒碰撞，转换器**默认拒绝静默猜测顺序**，必须提供共享 `biz_seq` 或显式传入 `--allow-approx-order` 确认近似排序（并打印精确碰撞计数）。
-> 2. **深交所成交表内含撤单行（`exec_type == '4'`）**：只要在 `SchemaMapping` 中提供 `event_type` 映射（例如 `exec_type -> event_type`，`'4' -> 2`、`'F' -> 3`），`SchemaMapping.normalize(..., table="trades")` 会自动将映射为 `2` 的行转为 `CANCEL_ORDER`，从唯一非零买/卖委托号提取 `order_id` 并清零买卖腿（若两腿同时非零或全零则直接报错拒绝）。
-> 3. **交易日历校验**：当 `timestamp_format` 为 `epoch_ms` 或 `iso_datetime` 时，转换器会自动按 `Asia/Shanghai` 校验全部行的自然日是否与目标 `--date` 一致，防止跨日脏数据混入同一交易日分区。
+> **分离式委托/成交表两项关键约束**：
+> 1. **`biz_seq` 必须两边同时提供或同时省略**：若两表带同一通道递增序号（如 `ApplSeqNum`），按该序号统一回放；若都不带且发生跨表同毫秒碰撞，转换器**默认拒绝静默猜测顺序**，必须提供共享 `biz_seq` 或显式传入 `--allow-approx-order` 确认近似排序。
+> 2. **成交表混有撤单行（如深交所 `exec_type == '4'`）**：在 `SchemaMapping` 中配置 `event_type` 映射（`'4' -> 2`、`'F' -> 3`），转换器会自动将其转为 `CANCEL_ORDER`，从唯一非零买/卖委托号提取 `order_id` 并清零买卖腿。
+> 3. **时区自然日校验**：当 `timestamp_format` 为 `epoch_ms` 或 `iso_datetime` 时，转换器按 `market.timezone`（如 `Asia/Shanghai`、`America/New_York`、`UTC`）校验全部行的自然日是否与 `--date` 一致。
 
-### 2B. CSV / Gzip CSV 输入 (`CsvIngestionAdapter`)
-
-对于 `.csv` 或 `.csv.gz` 文件，`python/tickforge/adapters/csv_adapter.py` 中的 `CsvIngestionAdapter` 会以字符串读入全部字段（保护前导零股票代码与完整 `uint64` 精度），再交由 `SchemaMapping` 校验转换：
+### CSV / Gzip CSV 编程接口 (`CsvIngestionAdapter`)
 
 ```python
 from tickforge.adapters.base import SchemaMapping
 from tickforge.adapters.csv_adapter import CsvIngestionAdapter
 
-mapping = SchemaMapping.from_yaml("mapping.yaml")
-adapter = CsvIngestionAdapter("data/real", mapping=mapping, separator=",")
+mapping = SchemaMapping.preset("us_itch_csv")
+adapter = CsvIngestionAdapter("data/us", mapping=mapping, separator=",")
 adapter.convert(
     "2025-03-03",
-    events="/mnt/l2/20250303/events.csv.gz",
+    events="/mnt/itch/20250303/nasdaq_itch.csv.gz",
     num_shards=16,
 )
 ```
 
-别忘了同时准备好 `meta/symbols.parquet`（字段见 `CONTRACT.md` §1.2：`symbol_id`, `symbol`, `exchange`, `industry`, `prev_close_ticks`, `mkt_cap_yi`），即可直接运行 Stage-2 行业市值中性化与诊断报告。
+配套标的元数据 `meta/symbols_date=YYYY-MM-DD.parquet` 或 `meta/symbols.parquet` 推荐使用规范列名：`symbol_id`, `symbol`, `exchange`, `sector`, `prev_close_ticks`, `mkt_cap`（同时向后兼容 `industry` / `mkt_cap_yi` 与 `meta/instruments_date=YYYY-MM-DD.parquet`）。
 
 ---
 
-## 场景 3：编写自定义 `DataAdapter`（DolphinDB / ClickHouse / 单股文件目录树）
+## 场景 4：自定义 `DataAdapter`（DolphinDB / ClickHouse / Kafka 归档 / 单股目录树）
 
-`DataAdapter` 抽象基类位于 `python/tickforge/adapters/base.py`，只需实现 4 个方法：
+`FeedAdapterProtocol`（`python/tickforge/contracts.py`）与 `DataAdapter` ABC（`python/tickforge/adapters/base.py`）要求实现 4 个方法：
 
 - `discover_dates(self) -> list[str]`
 - `get_shard_paths(self, date: str) -> list[Path]`
-- `load_symbols(self) -> pl.DataFrame`
+- `load_symbols(self, date: str | None = None) -> pl.DataFrame`
 - `load_forward_returns(self, date: str) -> pl.DataFrame`
 
-仓库内置了 `LegacyAdapter` 模板（`python/tickforge/adapters/custom_example.py`），直接继承 `PartitionedParquetAdapter`，按需物化并复用本地规范分片：
+可直接继承 `PartitionedParquetAdapter` 懒加载并复用本地规范分片：
 
 ```python
 from pathlib import Path
@@ -175,8 +208,8 @@ from tickforge.adapters.parquet import PartitionedParquetAdapter, convert_to_can
 from tickforge.config import canonical_date
 
 
-class CompanyL2Adapter(PartitionedParquetAdapter):
-    """将按股票单文件目录树 / DolphinDB / ClickHouse 懒加载并物化为规范分片。"""
+class ExchangeFeedAdapter(PartitionedParquetAdapter):
+    """将数据库（ClickHouse / DolphinDB）或单标的目录树懒加载为规范分片。"""
 
     def __init__(self, data_dir: Path, source: Path, mapping: SchemaMapping) -> None:
         super().__init__(data_dir)
@@ -184,13 +217,11 @@ class CompanyL2Adapter(PartitionedParquetAdapter):
         self.mapping = mapping
 
     def discover_dates(self) -> list[str]:
-        # 数据库场景可改为查询 DISTINCT trading_date
         return sorted(p.name for p in self.source.glob("????-??-??") if p.is_dir())
 
     def fetch(self, date: str) -> pl.DataFrame:
         # ClickHouse: pl.from_arrow(client.query_arrow(sql, parameters={"day": date}))
         # DolphinDB:  pl.from_pandas(session.call("eventsForDay", date))
-        # 单股目录树:
         return pl.read_parquet(self.source / canonical_date(date) / "*.parquet")
 
     def get_shard_paths(self, date: str) -> list[Path]:
@@ -201,65 +232,15 @@ class CompanyL2Adapter(PartitionedParquetAdapter):
         )
 ```
 
-> **提示**：若上游数据存在修订，记得在修订后删除对应 `raw/date=YYYY-MM-DD/` 缓存目录触发重建；对于 5,000 股超大日数据，可在数据库查询层直接按 `symbol_id % num_shards` 分桶拉取，进一步压低转换阶段峰值内存。
-
----
-
-## 场景 4：扩展自定义因子（Stage-2 Polars vs Stage-1 Rust）
-
-| 需求类型 | 应放在哪一层 | 迭代速度 | 是否需重编译 Rust |
-|---|---|---|---|
-| 基于 `atomic_1m` 或 `stage1_daily` 的组合、时段占比、滚动/截面衍生特征 | **Stage 2 (Polars)** | 秒级 | 否 |
-| 需要直接扫描原始逐笔事件、访问订单存活时间或 Top-5 盘口迁移路径 | **Stage 1 (Rust)** | 分钟级 | 是（`maturin develop --release`） |
-
-### 4A. 新增 Stage-2 Polars 因子 (`@stage2_factor`)
-
-TickForge 在 `python/tickforge/factors/registry.py` 中提供了原生 `@stage2_factor` 装饰器。被装饰函数的签名为 `fn(atomic: pl.DataFrame | None, daily: pl.DataFrame) -> pl.Expr | pl.DataFrame`：
-
-- 返回 `pl.Expr` 时：`requires_atomic_1m=True`（默认）表示在 `atomic_1m` 上按 `(date, symbol_id)` 分组聚合；`requires_atomic_1m=False` 表示在 `daily` 上按行向量化计算。
-- 返回 `pl.DataFrame` 时：必须包含 `date`、`symbol_id` 以及与 `name` 同名的输出列。
-- **注意**：需在加载 `PipelineConfig` 前完成注册，且 `name` 不能与已有 Stage-1/Stage-2 因子重名。
-
-```python
-import polars as pl
-from tickforge.factors.registry import stage2_factor
-
-
-@stage2_factor(
-    name="close_30m_inflow_ratio",
-    description="尾盘 30 分钟净主动流入占比（基于 Layer 1 atomic_1m 缓存）",
-    requires_atomic_1m=True,
-)
-def close_30m_inflow_ratio(atomic: pl.DataFrame | None, daily: pl.DataFrame) -> pl.Expr:
-    # 下午连续竞价共 117 分钟 (minute_idx 120..236)，尾盘 30 分钟对应 >= 207
-    tail = pl.col("minute_idx") >= 207
-    net = (pl.col("active_buy_amt") - pl.col("active_sell_amt")).filter(tail).sum()
-    amt = pl.col("amount").filter(tail).sum()
-    return pl.when(amt.abs() > 1e-12).then(net / amt)
-```
-
-注册完成后，在流水线 YAML 的 `stage2.derived_factors` 中加入 `"close_30m_inflow_ratio"`（或直接调用对应 Stage-2 计算入口），即可复用 `atomic_1m` 缓存，无需重新扫盘原始 L2。
-
-### 4B. 新增 Stage-1 Rust 逐笔算子（标准 5 步纪律）
-
-1. **定义数学规范**：先在 `docs/factor-spec.md` 中写清精确公式、连续竞价过滤规则与 NaN/EPS 边界。
-2. **实现 Rust 内核**：在 `crates/tickforge-core/src/factors/` 注册新因子 ID、归属 family（`trade_flow` / `order_flow` / `lob`）及 `requires_lob` 标志，并在 `SymbolState` 中添加标量累积字段与 `FactorMask` 开关。
-3. **同步 Golden Reference**：在 `python/tickforge/baselines/pandas_ref.py` 中用最直白的纯 Python/Pandas 写出同一公式。
-4. **重新编译与验证 Parity**：
-   ```bash
-   make build
-   make test-rust
-   make parity
-   ```
-5. **基准复核**：运行 `make bench` 确认新算子未破坏共享 I/O 缩放或引入额外堆分配。
+> 若需要扩展 Stage-2 衍生因子、自定义截面中性化变换或新增 Rust 原生 `StreamOperator`，请继续阅读 [docs/extending-operators.md](extending-operators.md)。
 
 ---
 
 ## 30 分钟接入 CheckList
 
-- [ ] `raw/date=YYYY-MM-DD/shard=XXXX.parquet` 11 列名称、类型、`price_multiplier` 与 `timestamp_format` 核对无误
-- [ ] 开盘集合竞价事件 (`09:15–09:30`) 已保留，`symbol_id` 分片互斥且 shard 内严格有序
-- [ ] 若深交所 `trades` 表混有撤单记录，已拆分并映射到 `event_type = 2`
-- [ ] `tickforge inspect` 抽样盘口价差全部 `> 0`，数量级符合 A 股现实（如 `1~30 bps`）
-- [ ] `tickforge parity` 全部 22 个因子显示 PASS（`nan_match = True`, `atol=1e-7`, `rtol=1e-6`）
-- [ ] `meta/symbols.parquet` 已就绪，`tickforge run` 顺利产出 `stage1_daily`、`atomic_1m`、`stage2_panel` 与 HTML 报告
+- [ ] 已选定匹配的 `MarketProfile`（内置预设或自定义 YAML），确认 `timezone`、`price_scale`、`qty_scale` 与 `contract_multiplier`
+- [ ] `raw/date=YYYY-MM-DD/shard=XXXX.parquet` 11 列符合 `tickforge.l2_events.v1`，分片互斥且 `(symbol_id ASC, biz_seq ASC)` 严格有序
+- [ ] 盘前挂撤单事件已保留；若分离式 `trades` 表混有撤单，已映射至 `event_type = 2`
+- [ ] `tickforge inspect --market <name>` 抽样盘口价差全部 `> 0`，数量级符合该市场微观结构
+- [ ] `tickforge parity --market <name>` 全部 33 列通过（5 项整数精确相等、`nan_match = True`、`atol=1e-7`, `rtol=1e-6`）
+- [ ] `meta/symbols.parquet`（`sector` / `mkt_cap`）就绪，`tickforge run --market <name>` 顺利产出 `atomic_bars`、`stage1_daily`、`stage2_panel` 与 HTML 报告

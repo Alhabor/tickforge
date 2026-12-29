@@ -1,0 +1,33 @@
+name: cn_a_share
+timezone: Asia/Shanghai
+quote_currency: CNY
+price_scale: 0.0001
+qty_scale: 1.0
+contract_multiplier: 1.0
+bar_interval_ms: 60000
+day_ms: 86400000
+sessions:
+- name: morning
+  start_ms: 34200000
+  end_ms: 41400000
+- name: afternoon
+  start_ms: 46800000
+  end_ms: 53820000
+pre_open_start_ms: 33300000
+lot_size: 100
+price_tick_step: 100
+price_limit_pct: 0.1
+lob_depth: 5
+ofi_weights:
+- 1.0
+- 0.8
+- 0.6
+- 0.4
+- 0.2
+big_order_threshold: 200000
+small_order_threshold: 40000
+symbol_suffix: CN
+neutralize_categorical:
+- industry
+neutralize_log_continuous:
+- mkt_cap

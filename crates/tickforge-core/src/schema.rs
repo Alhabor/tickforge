@@ -2,7 +2,7 @@ use crate::{Error, Result};
 use arrow::datatypes::{DataType::*, Field, Schema, SchemaRef};
 use std::sync::Arc;
 
-pub const STAGE1_ENGINE_VERSION: &str = "0.1.0-v2";
+pub const STAGE1_ENGINE_VERSION: &str = "0.2.0-v1";
 pub const EVENT_ADD: u8 = 1;
 pub const EVENT_CANCEL: u8 = 2;
 pub const EVENT_TRADE: u8 = 3;
@@ -11,7 +11,10 @@ pub const SIDE_BID: u8 = 1;
 pub const SIDE_ASK: u8 = 2;
 pub const ORDER_LIMIT: u8 = 1;
 pub const ORDER_MARKET: u8 = 2;
-pub const TICK_RMB: f64 = 1e-4;
+pub const L2_EVENTS_SCHEMA_VERSION: &str = "tickforge.l2_events.v1";
+pub const ATOMIC_BARS_SCHEMA_VERSION: &str = "tickforge.atomic_bars.v1";
+pub const STAGE1_DAILY_SCHEMA_VERSION: &str = "tickforge.stage1_daily.v1";
+pub const NUM_FACTORS: usize = ALL_BUILTIN_FACTORS.len();
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct TickEvent {
@@ -33,9 +36,9 @@ pub struct SymbolMeta {
     pub symbol_id: u32,
     pub symbol: String,
     pub exchange: String,
-    pub industry: String,
+    pub sector: String,
     pub prev_close_ticks: i32,
-    pub mkt_cap_yi: f64,
+    pub mkt_cap: f64,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -43,46 +46,47 @@ pub struct FactorMeta {
     pub name: &'static str,
     pub group: &'static str,
     pub requires_lob: bool,
+    pub requires_order_table: bool,
     pub description: &'static str,
 }
 
 // The discriminants are the bit positions and daily output offsets.
 macro_rules! factors {
-    ($($group:literal, $lob:literal => { $($variant:ident: $name:literal, $desc:literal;)+ })+) => {
+    ($($group:literal, $lob:literal, $table:literal => { $($variant:ident: $name:literal, $desc:literal;)+ })+) => {
         #[derive(Clone, Copy, Debug)]
         #[repr(u8)]
         pub enum Factor { $($($variant,)+)+ }
         pub const ALL_BUILTIN_FACTORS: [&str; 22] = [$($($name,)+)+];
         pub const FACTOR_META: [FactorMeta; 22] = [$($(FactorMeta {
-            name: $name, group: $group, requires_lob: $lob, description: $desc,
+            name: $name, group: $group, requires_lob: $lob, requires_order_table: $table, description: $desc,
         },)+)+];
     }
 }
 
 factors! {
-    "trade_flow", false => {
+    "trade_flow", false, false => {
         VwapDev: "vwap_dev", "Closing price deviation from VWAP, relative to VWAP";
         ActiveBuy: "active_buy_ratio", "Share of traded value initiated by buyers";
         NetInflow: "net_inflow_ratio", "Net buyer-initiated value divided by traded value";
         Big: "big_order_net_ratio", "Net large-trade buying divided by traded value";
         Small: "small_order_net_ratio", "Net small-trade buying divided by traded value";
         Count: "trade_count_imbalance", "Signed imbalance of buyer and seller trade counts";
-        Vol: "realized_vol_1m", "Root sum of squared log returns between active minutes";
-        Amihud: "amihud_illiq", "Mean absolute minute return per million RMB traded";
+        Vol: "realized_vol_1m", "Root sum of squared log returns between active bars";
+        Amihud: "amihud_illiq", "Mean absolute bar return per million quote units traded";
     }
-    "order_flow", false => {
+    "order_flow", false, true => {
         OrderAmount: "order_imbalance_amt", "Imbalance of bid and ask order values";
-        CancelRate: "cancel_rate_vol", "Cancelled shares divided by added shares";
+        CancelRate: "cancel_rate_vol", "Cancelled volume divided by added volume";
         BidCancel: "bid_cancel_rate", "Bid cancellation rate by volume";
         AskCancel: "ask_cancel_rate", "Ask cancellation rate by volume";
-        CancelImbalance: "cancel_imbalance", "Imbalance of bid and ask cancelled shares";
+        CancelImbalance: "cancel_imbalance", "Imbalance of bid and ask cancelled volumes";
         Latency: "mean_cancel_latency_ms", "Mean age of matched cancellations in milliseconds";
     }
-    "lob", true => {
+    "lob", true, true => {
         Ofi1: "ofi_l1_norm", "Net best-level order flow divided by absolute flow";
-        Ofi5: "ofi_l5_norm", "Normalized weighted five-level order flow";
+        Ofi5: "ofi_l5_norm", "Normalized weighted configured order flow";
         Queue: "queue_imbalance_l1", "Mean imbalance at the best quotes";
-        Depth: "depth_imbalance_l5", "Mean imbalance of aggregate five-level depth";
+        Depth: "depth_imbalance_l5", "Mean imbalance of aggregate configured depth";
         Microprice: "microprice_bias_bps", "Mean microprice deviation from midpoint in basis points";
         Quoted: "rel_quoted_spread_bps", "Mean quoted spread relative to midpoint in basis points";
         Effective: "effective_spread_bps", "Volume-weighted effective spread in basis points";
@@ -141,8 +145,8 @@ pub fn l2_events_schema() -> SchemaRef {
 }
 pub fn symbols_schema() -> SchemaRef {
     Arc::new(Schema::new(fields![
-        symbol_id: UInt32, symbol: Utf8, exchange: Utf8, industry: Utf8,
-        prev_close_ticks: Int32, mkt_cap_yi: Float64,
+        symbol_id: UInt32, symbol: Utf8, exchange: Utf8, sector: Utf8,
+        prev_close_ticks: Int32, mkt_cap: Float64,
     ]))
 }
 pub fn forward_returns_schema() -> SchemaRef {
@@ -162,13 +166,13 @@ pub fn stage1_daily_schema(mask: FactorMask) -> SchemaRef {
     );
     Arc::new(Schema::new(fields))
 }
-pub fn atomic_1m_schema() -> SchemaRef {
+pub fn atomic_bars_schema() -> SchemaRef {
     Arc::new(Schema::new(fields![
-        date: Utf8, symbol_id: UInt32, minute_idx: UInt16, open: Float64, high: Float64,
+        date: Utf8, symbol_id: UInt32, bucket_idx: UInt32, open: Float64, high: Float64,
         low: Float64, close: Float64, volume: Int64, amount: Float64,
         active_buy_amt: Float64, active_sell_amt: Float64, big_buy_amt: Float64, big_sell_amt: Float64,
         n_trades: UInt32, n_orders: UInt32, n_cancels: UInt32, cancel_vol: Int64, add_vol: Int64,
         end_bid1: Float64, end_ask1: Float64, end_bid1_vol: Int64, end_ask1_vol: Int64,
-        minute_ofi_l1: Float64, avg_spread_bps: Float64,
+        bucket_ofi_l1: Float64, avg_spread_bps: Float64,
     ]))
 }

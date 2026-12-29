@@ -1,5 +1,7 @@
 """Canonicalization at the CSV / vendor-Parquet boundary."""
 
+from datetime import datetime
+
 import polars as pl
 import pytest
 
@@ -9,6 +11,7 @@ from tickforge.adapters import (
     SchemaMapping,
     convert_to_canonical_parquet,
 )
+from tickforge.market import MarketProfile
 
 from .test_orderbook import AM, DATE, SCHEMA
 
@@ -134,8 +137,6 @@ def test_split_same_ms_requires_sequence_or_explicit_approximation(tmp_path):
 
 @pytest.mark.parametrize("timestamp_format", ["epoch_ms", "iso_datetime"])
 def test_reject_wrong_shanghai_date(tmp_path, timestamp_format):
-    from datetime import datetime
-
     # Still Jan 5 in UTC, already Jan 6 in Shanghai.
     instant = datetime.fromisoformat(f"{DATE}T16:30:00+00:00")
     ts = int(instant.timestamp() * 1000) if timestamp_format == "epoch_ms" else instant.isoformat()
@@ -146,3 +147,81 @@ def test_reject_wrong_shanghai_date(tmp_path, timestamp_format):
         convert_to_canonical_parquet(
             tmp_path, DATE, events=events, mapping=SchemaMapping(timestamp_format=timestamp_format)
         )
+
+
+def test_us_itch_csv_preset(tmp_path):
+    csv = tmp_path / "itch.csv"
+    csv.write_text(
+        "stock_locate,sequence,timestamp,message_type,buy_sell_indicator,"
+        "order_reference_number,price,shares\n"
+        "17,1,34200123,A,B,42,123.45,250\n"
+        "17,2,34200456,X,B,42,0,25\n"
+    )
+    adapter = CsvIngestionAdapter(tmp_path, SchemaMapping.preset("us_itch_csv"))
+    paths = adapter.convert(
+        DATE, events=csv, market=MarketProfile.preset("us_equity"), num_shards=1
+    )
+    events = pl.read_parquet(paths)
+    assert events.schema == pl.Schema(SCHEMA)
+    assert events.select(
+        "symbol_id", "timestamp_ms", "event_type", "side", "order_id", "price_ticks", "volume"
+    ).rows() == [(17, AM + 123, 1, 1, 42, 1_234_500, 250), (17, AM + 456, 2, 1, 42, 0, 25)]
+
+
+def test_crypto_l2_fractional_qty_and_utc_date(tmp_path):
+    market = MarketProfile.preset("crypto_24x7")
+    mapping = SchemaMapping.preset("crypto_l2")
+    assert mapping.qty_multiplier == 10_000
+    instant = datetime.fromisoformat(f"{DATE}T23:59:59.999+00:00")
+    ts = int(instant.timestamp() * 1000)
+    raw = pl.DataFrame(
+        {
+            "symbol_id": 9,
+            "timestamp": [ts - 1, ts],
+            "price": 65000.125,
+            "qty": [0.0001, 0.1234],
+            "type": "trade",
+            "side": ["buy", "sell"],
+        }
+    )
+    paths = convert_to_canonical_parquet(
+        tmp_path,
+        DATE,
+        events=raw,
+        mapping=mapping,
+        market=market,
+        num_shards=1,
+    )
+    events = pl.read_parquet(paths)
+    assert events.schema == pl.Schema(SCHEMA)
+    assert events.select("timestamp_ms", "side", "price_ticks", "volume").rows() == [
+        (86_399_998, 1, 650_001_250, 1),
+        (86_399_999, 2, 650_001_250, 1234),
+    ]
+    with pytest.raises(ValueError, match="date"):
+        mapping.normalize(raw.with_columns(timestamp=ts + 1), expected_date=DATE, market=market)
+
+
+@pytest.mark.parametrize("timestamp_format", ["iso_datetime", "epoch_ms"])
+def test_us_itch_verifies_new_york_date(timestamp_format):
+    # The same instant belongs to Jan 6 in UTC and Jan 5 in New York (EST).
+    instant = datetime.fromisoformat("2026-01-06T02:00:00.123+00:00")
+    ts = int(instant.timestamp() * 1000) if timestamp_format == "epoch_ms" else instant.isoformat()
+    raw = pl.DataFrame(
+        {
+            "stock_locate": 7,
+            "timestamp": ts,
+            "message_type": "P",
+            "buy_sell_indicator": "S",
+            "price": 100.0,
+            "shares": 20,
+        }
+    )
+    mapping = SchemaMapping.preset("us_itch_csv").model_copy(
+        update={"timestamp_format": timestamp_format}
+    )
+    market = MarketProfile.preset("us_equity")
+    events = mapping.normalize(raw, expected_date=DATE, market=market)
+    assert events["timestamp_ms"].to_list() == [21 * 3_600_000 + 123]
+    with pytest.raises(ValueError, match="date"):
+        mapping.normalize(raw, expected_date="2026-01-06", market=market)

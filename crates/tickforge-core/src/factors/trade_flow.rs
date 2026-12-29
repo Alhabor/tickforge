@@ -1,6 +1,5 @@
-use super::{safe_div, FactorConfig};
-use crate::schema::*;
-use crate::session::MINUTES;
+use super::{safe_div, BarBucket, Buckets, EventContext, FactorConfig, StreamOperator};
+use crate::{market::MarketProfile, schema::*};
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct TradeBar {
@@ -18,7 +17,9 @@ pub struct TradeBar {
 }
 
 impl TradeBar {
-    pub(super) fn record(&mut self, e: &TickEvent, price: f64, amt: f64, big: bool, signed: bool) {
+    pub(super) fn record(&mut self, ctx: &EventContext, signed: bool) {
+        let (e, price, amt) = (ctx.event, ctx.price, ctx.notional);
+        let big = amt >= ctx.config.big_order_threshold;
         if self.n_trades == 0 {
             self.open = price;
             self.high = price;
@@ -60,97 +61,126 @@ impl TradeBar {
     }
 }
 
-type MinuteCloseAmount = [Option<(f64, f64)>; MINUTES];
-
 #[derive(Default)]
-pub(super) struct TradeFlow {
-    pub bar: TradeBar,
+struct SignedTrades {
     small_buy: f64,
     small_sell: f64,
     n_buy: u64,
     n_sell: u64,
-    // Only needed if minute-return factors are selected without the atomic cache.
-    minutes: Option<Box<MinuteCloseAmount>>,
 }
 
-impl TradeFlow {
-    pub fn new(config: FactorConfig) -> Self {
-        let minutes = (!config.atomic && config.needs_returns()).then(|| Box::new([None; MINUTES]));
+pub(super) struct TradeFlow<'a> {
+    pub bar: TradeBar,
+    signed: SignedTrades,
+    market: &'a MarketProfile,
+    needs_returns: bool,
+    atomic: Option<Buckets<BarBucket>>,
+    closes: Option<Buckets<Option<(f64, f64)>>>,
+}
+
+impl<'a> TradeFlow<'a> {
+    pub fn new(config: FactorConfig<'a>, needs_returns: bool) -> Self {
+        let len = config.clock.total_buckets();
         Self {
-            minutes,
-            ..Self::default()
+            market: config.market,
+            needs_returns,
+            bar: TradeBar::default(),
+            signed: SignedTrades::default(),
+            atomic: config.atomic.then(|| Buckets::new(len)),
+            closes: (!config.atomic && needs_returns).then(|| Buckets::new(len)),
         }
     }
 
-    pub fn record(
-        &mut self,
-        e: &TickEvent,
-        idx: usize,
-        config: FactorConfig,
-        minute: Option<&mut TradeBar>,
-    ) {
-        let price = e.price_ticks as f64 * TICK_RMB;
-        let amt = price * e.volume as f64;
-        let big = amt >= config.big_order_threshold_rmb;
-        let mask = config.mask;
-        self.bar
-            .record(e, price, amt, big, mask.intersects(FactorMask::TRADE));
-        if let Some(bar) = minute {
-            bar.record(e, price, amt, big, true);
-        } else if let Some(minutes) = &mut self.minutes {
-            let m = minutes[idx].get_or_insert((price, 0.0));
-            m.0 = price;
-            m.1 += amt;
+    pub fn reset(&mut self) {
+        self.bar = TradeBar::default();
+        self.signed = SignedTrades::default();
+        if let Some(bars) = &mut self.atomic {
+            bars.clear();
         }
-        if mask.contains(Factor::Small) && amt < config.small_order_threshold_rmb {
+        if let Some(closes) = &mut self.closes {
+            closes.clear();
+        }
+    }
+
+    pub fn prepare(&mut self) {
+        if let Some(bars) = &mut self.atomic {
+            bars.prepare();
+            for b in &mut bars.values {
+                b.finish();
+            }
+        }
+        if let Some(closes) = &mut self.closes {
+            closes.prepare();
+        }
+    }
+
+    pub fn bars(&self) -> Option<&Buckets<BarBucket>> {
+        self.atomic.as_ref()
+    }
+}
+
+impl StreamOperator for TradeFlow<'_> {
+    #[inline]
+    fn on_event(&mut self, ctx: &EventContext) {
+        let Some(idx) = ctx.bucket_idx else { return };
+        if let Some(bars) = &mut self.atomic {
+            bars.get_mut(idx).record(ctx);
+        }
+        let e = ctx.event;
+        if e.event_type != EVENT_TRADE {
+            return;
+        }
+        let mask = ctx.config.mask;
+        self.bar.record(ctx, mask.intersects(FactorMask::TRADE));
+        if let Some(closes) = &mut self.closes {
+            let m = closes.get_mut(idx).get_or_insert((ctx.price, 0.0));
+            m.0 = ctx.price;
+            m.1 += ctx.notional;
+        }
+        if mask.contains(Factor::Small) && ctx.notional < ctx.config.small_order_threshold {
             match e.side {
-                SIDE_BID => self.small_buy += amt,
-                SIDE_ASK => self.small_sell += amt,
+                SIDE_BID => self.signed.small_buy += ctx.notional,
+                SIDE_ASK => self.signed.small_sell += ctx.notional,
                 _ => {}
             }
         }
         if mask.contains(Factor::Count) {
-            self.n_buy += u64::from(e.side == SIDE_BID);
-            self.n_sell += u64::from(e.side == SIDE_ASK);
+            self.signed.n_buy += u64::from(e.side == SIDE_BID);
+            self.signed.n_sell += u64::from(e.side == SIDE_ASK);
         }
     }
 
-    pub fn values(
-        &self,
-        vwap: f64,
-        atomic: Option<&[super::MinuteBucket; MINUTES]>,
-        config: FactorConfig,
-    ) -> [f64; 8] {
+    fn finalize(&self, out: &mut [f64; NUM_FACTORS]) {
         let b = &self.bar;
-        let (vol, amihud) = if !config.needs_returns() {
+        let vwap = self.market.vwap(b.amount, b.volume);
+        let (vol, amihud) = if !self.needs_returns {
             (f64::NAN, f64::NAN)
-        } else if let Some(minutes) = atomic {
+        } else if let Some(bars) = &self.atomic {
             returns(
-                minutes
-                    .iter()
-                    .filter(|m| m.trade.n_trades > 0)
-                    .map(|m| (m.trade.close, m.trade.amount)),
+                bars.iter()
+                    .filter(|(_, m)| m.trade.n_trades > 0)
+                    .map(|(_, m)| (m.trade.close, m.trade.amount)),
             )
         } else {
             returns(
-                self.minutes
+                self.closes
                     .iter()
-                    .flat_map(|m| m.iter().flatten().copied()),
+                    .flat_map(|c| c.iter().filter_map(|(_, v)| *v)),
             )
         };
-        [
+        out[..8].copy_from_slice(&[
             safe_div(b.close - vwap, vwap),
             safe_div(b.active_buy_amt, b.amount),
             safe_div(b.active_buy_amt - b.active_sell_amt, b.amount),
             safe_div(b.big_buy_amt - b.big_sell_amt, b.amount),
-            safe_div(self.small_buy - self.small_sell, b.amount),
+            safe_div(self.signed.small_buy - self.signed.small_sell, b.amount),
             safe_div(
-                self.n_buy as f64 - self.n_sell as f64,
-                (self.n_buy + self.n_sell) as f64,
+                self.signed.n_buy as f64 - self.signed.n_sell as f64,
+                (self.signed.n_buy + self.signed.n_sell) as f64,
             ),
             vol,
             amihud,
-        ]
+        ]);
     }
 }
 

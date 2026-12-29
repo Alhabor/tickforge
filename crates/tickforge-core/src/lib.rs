@@ -1,7 +1,8 @@
-//! Streaming L2 replay, factor computation and simulation for A-share equities.
+//! Streaming L2 replay, factor computation and simulation for configurable markets.
 pub mod engine;
 pub mod factors;
 pub mod io;
+pub mod market;
 pub mod orderbook;
 pub mod schema;
 pub mod session;

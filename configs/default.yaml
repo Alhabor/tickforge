@@ -1,15 +1,17 @@
 # Paths are relative to the working directory. Run "tickforge sim --output data" first.
+market: cn_a_share
+
 data:
   data_dir: data                 # raw/ and meta/ in, stage1_daily/ and stage2_panel/ out
   dates: []                      # Discover all dates, or set e.g. ["2025-03-03"]
 
 stage1:
   selected_factors: null         # All 22, or a list of individual names and/or family names
-  big_order_threshold_rmb: 200000  # Inclusive
-  small_order_threshold_rmb: 40000 # Exclusive
+  big_order_threshold: null  # Use market threshold (inclusive)
+  small_order_threshold: null # Use market threshold (exclusive)
   num_threads: null              # Let the Rust engine choose
   enable_lob: null               # Automatic, including Stage 2 OFI and spread dependencies
-  cache_atomic_1m: true          # Persist minute bars for subsequent runs with new factors
+  cache_atomic_bars: true          # Persist market bars for subsequent runs with new factors
 
 stage2:
   enabled: true
@@ -23,7 +25,11 @@ stage2:
     - spread_vol_ratio
     - smart_money_imbalance
   # Keep raw factors. Other transforms use the winsorized series when available.
-  transforms: [winsorize_mad, cs_rank, cs_zscore, neutralize_industry_mktcap]
+  transforms: [winsorize_mad, cs_rank, cs_zscore, neutralize_exposures]
+  neutralize:
+    categorical_cols: [industry]
+    continuous_cols: []
+    log_continuous_cols: [mkt_cap]
   mad_k: 3.0                    # Radius in units of 1.4826 × MAD
   transform_factors: null       # All selected factors. Use [] to keep only raw values.
 

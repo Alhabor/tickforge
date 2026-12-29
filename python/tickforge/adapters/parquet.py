@@ -1,5 +1,6 @@
 """Partition discovery and conversion for a single trading date."""
 
+import json
 import warnings
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -7,6 +8,8 @@ from tempfile import TemporaryDirectory
 import polars as pl
 
 from ..config import canonical_date, date_lock
+from ..contracts import L2_EVENTS_SCHEMA_VERSION, EventType, OrderType, Side
+from ..market import MarketProfile
 from .base import EVENT_SCHEMA, DataAdapter, SchemaMapping
 
 
@@ -33,9 +36,10 @@ class PartitionedParquetAdapter(DataAdapter):
     def load_symbols(self, date: str | None = None) -> pl.DataFrame:
         meta = self.data_dir / "meta"
         if date is not None:
-            dated = meta / f"symbols_date={canonical_date(date)}.parquet"
-            if dated.is_file():
-                return pl.read_parquet(dated, hive_partitioning=False)
+            for prefix in ("symbols", "instruments"):
+                dated = meta / f"{prefix}_date={canonical_date(date)}.parquet"
+                if dated.is_file():
+                    return pl.read_parquet(dated, hive_partitioning=False)
         path = meta / "symbols.parquet"
         stat = path.stat()
         key = (stat.st_ino, stat.st_size, stat.st_mtime_ns)
@@ -66,21 +70,21 @@ def _validate(frame: pl.DataFrame) -> None:
     order = pl.col("order_id")
     single_order = (order != 0) & (pl.col("bid_order_id") == 0) & (pl.col("ask_order_id") == 0)
     add = (
-        (event == 1)
+        (event == EventType.ADD_ORDER)
         & single_order
-        & side.is_in([1, 2])
+        & side.is_in([int(Side.BID), int(Side.ASK)])
         & (volume > 0)
-        & (((kind == 1) & (price > 0)) | ((kind == 2) & (price >= 0)))
+        & (((kind == OrderType.LIMIT) & (price > 0)) | ((kind == OrderType.MARKET) & (price >= 0)))
     )
-    cancel = (event == 2) & single_order & (volume >= 0) & (price >= 0)
-    trade = (event == 3) & (order == 0) & (price > 0) & (volume > 0)
-    valid = pl.col("timestamp_ms").is_between(0, 86_399_999) & side.is_in([0, 1, 2])
+    cancel = (event == EventType.CANCEL_ORDER) & single_order & (volume >= 0) & (price >= 0)
+    trade = (event == EventType.TRADE) & (order == 0) & (price > 0) & (volume > 0)
+    valid = side.is_in([int(s) for s in Side])  # normalize already checked the market day
     if not frame.select((valid & (add | cancel | trade)).all()).item():
         raise ValueError(
             "Invalid event_type, timestamp_ms, side, order_type, order_id, "
             "bid_order_id, ask_order_id, price_ticks or volume"
         )
-    adds = frame.select("symbol_id", "order_id", "event_type").filter(event == 1)
+    adds = frame.select("symbol_id", "order_id", "event_type").filter(event == EventType.ADD_ORDER)
     if adds.select(pl.struct("symbol_id", "order_id").is_duplicated().any()).item():
         raise ValueError("Duplicate ADD_ORDER order_id for the same symbol_id")
 
@@ -113,6 +117,7 @@ def convert_to_canonical_parquet(
     orders: Source | None = None,
     trades: Source | None = None,
     mapping: SchemaMapping | None = None,
+    market: MarketProfile | None = None,
     num_shards: int = 8,
     allow_approximate_order: bool = False,
 ) -> list[Path]:
@@ -126,12 +131,12 @@ def convert_to_canonical_parquet(
         raise ValueError("num_shards must be positive")
     schema = mapping or SchemaMapping()
     if events is not None and orders is None and trades is None:
-        frame = schema.normalize(_read(events), expected_date=date)
+        frame = schema.normalize(_read(events), expected_date=date, market=market)
         del events
     elif events is None and orders is not None and trades is not None:
-        left = schema.normalize(_read(orders), "orders", expected_date=date)
+        left = schema.normalize(_read(orders), "orders", expected_date=date, market=market)
         del orders
-        right = schema.normalize(_read(trades), "trades", expected_date=date)
+        right = schema.normalize(_read(trades), "trades", expected_date=date, market=market)
         del trades
         if left.columns != right.columns:
             raise ValueError("Provide biz_seq on both input tables or neither")
@@ -166,9 +171,20 @@ def convert_to_canonical_parquet(
             path = dest / f"shard={shard_id:04d}.parquet"
             frame.filter(shard_ids == shard_id).write_parquet(Path(temp) / path.name)
             paths.append(path)
+        manifest = {
+            "schema_version": L2_EVENTS_SCHEMA_VERSION,
+            "market": MarketProfile.resolve(market).name,
+            "date": date,
+            "num_shards": len(paths),
+            "total_events": frame.height,
+            "num_symbols": frame["symbol_id"].n_unique(),
+        }
+        staged = Path(temp) / "manifest.json"
+        staged.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
         del frame, shard_ids
         for path in paths:
             (Path(temp) / path.name).replace(path)
         for stale in set(dest.glob("shard=*.parquet")).difference(paths):
             stale.unlink()
+        staged.replace(dest / staged.name)
     return sorted(paths)

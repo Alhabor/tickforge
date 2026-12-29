@@ -21,6 +21,9 @@ def invoke(*args):
 def test_catalog_and_argument_validation():
     info = invoke("info")
     assert "TickForge" in info and "22" in info
+    markets = invoke("markets")
+    for name in ("cn_a_share", "us_equity", "hk_equity", "crypto_24x7", "cn_futures"):
+        assert name in markets
     catalog = invoke("factors")
     assert "vwap_dev" in catalog and "ofi_l5_norm" in catalog
     assert "open_30m_ofi_ratio" in catalog
@@ -51,9 +54,11 @@ def test_convert_mapped_csv(tmp_path):
 
 
 def test_sim_run_parity_inspect_and_bench(tmp_path):
-    common = ["--date", DATE, "--data-dir", tmp_path]
+    common = ["--date", DATE, "--data-dir", tmp_path, "--market", "us_equity"]
     invoke(
         "sim",
+        "--market",
+        "us_equity",
         "--date",
         DATE,
         "--output",
@@ -72,9 +77,9 @@ def test_sim_run_parity_inspect_and_bench(tmp_path):
     daily = pl.read_parquet(tmp_path / "stage1_daily" / f"date={DATE}.parquet")
     sid = daily["symbol_id"][0]
     output = invoke("inspect", *common, "--symbol-id", sid, "--snapshots", 2)
-    assert f"{sid:06d}" in output
+    assert "America/New_York" in output and "vwap_dev" in output
     invoke("parity", *common, "--symbols", 3, "--report", tmp_path / "audit.html")
-    audit = (tmp_path / "audit.html").read_text()
+    audit = (tmp_path / "audit.html").read_text(encoding="utf-8")
     assert "PASS" in audit and "book_depth_slope" in audit
     invoke(
         "bench",
@@ -88,6 +93,43 @@ def test_sim_run_parity_inspect_and_bench(tmp_path):
         "--json-out",
         tmp_path / "bench.json",
     )
-    rows = json.loads((tmp_path / "bench.json").read_text())["engine_comparison"]
+    report = json.loads((tmp_path / "bench.json").read_text(encoding="utf-8"))
+    assert report["market"] == "us_equity"
+    rows = report["engine_comparison"]
     assert [row["num_symbols"] for row in rows] == [1, 4, 4, 1, 4]
     assert (tmp_path / "benchmark.html").is_file()
+
+
+def test_crypto_parity(tmp_path):
+    invoke(
+        "sim",
+        "--market",
+        "crypto_24x7",
+        "--date",
+        DATE,
+        "--output",
+        tmp_path,
+        "--symbols",
+        3,
+        "--events-per-symbol",
+        400,
+        "--shards",
+        1,
+    )
+    report = tmp_path / "crypto.html"
+    summary = invoke(
+        "parity",
+        "--market",
+        "crypto_24x7",
+        "--date",
+        DATE,
+        "--data-dir",
+        tmp_path,
+        "--symbols",
+        3,
+        "--report",
+        report,
+    )
+    for output in (summary, report.read_text(encoding="utf-8")):
+        assert "TICKFORGE / LEVEL 2 · crypto_24x7" in output
+        assert "33/33 passed" in output

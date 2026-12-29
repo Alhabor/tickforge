@@ -4,6 +4,7 @@ from pathlib import Path
 
 import polars as pl
 
+from ..market import MarketProfile
 from .base import SchemaMapping
 from .parquet import PartitionedParquetAdapter, convert_to_canonical_parquet
 
@@ -32,6 +33,7 @@ class CsvIngestionAdapter(PartitionedParquetAdapter):
         orders: str | Path | None = None,
         trades: str | Path | None = None,
         num_shards: int = 8,
+        market: MarketProfile | None = None,
         allow_approximate_order: bool = False,
     ) -> list[Path]:
         def read(path: str | Path | None) -> pl.DataFrame | None:
@@ -48,6 +50,7 @@ class CsvIngestionAdapter(PartitionedParquetAdapter):
             orders=read(orders),
             trades=read(trades),
             mapping=self.mapping,
+            market=market,
             num_shards=num_shards,
             allow_approximate_order=allow_approximate_order,
         )
